@@ -129,45 +129,57 @@ function matches(el, selector) {
 export function createDocument() {
   const app = new FakeElement('div', { id: 'app' })
 
-  const mkStatus = (id) => {
-    const sec = new FakeElement('section', { id, className: 'card status' })
-    const detail = new FakeElement('p', { className: 'line-detail' })
-    sec.append(detail)
-    return sec
+  /**
+   * 状态行（2026-12 起是「运行状态」分组里的一行，不再是独立卡片）：
+   * 结构为 `.status-row[data-state]` 内含 `.dot` 与 `.line-detail`。
+   * main.ts 只依赖 `.line-detail` 与 `dataset.state`，故桩只建这两项 + 语义 label。
+   */
+  const mkStatus = (id, name) => {
+    const row = new FakeElement('div', { id, className: 'status-row' })
+    const dot = new FakeElement('span', { className: 'dot' })
+    const label = new FakeElement('span', { className: 'status-name' })
+    label.textContent = name
+    const detail = new FakeElement('span', { className: 'line-detail' })
+    row.append(dot, label, detail)
+    return row
   }
-  const server = mkStatus('server-status')
-  // 执行引擎状态卡：与真实 index.html 的 #runner-status 对应。
-  const runner = mkStatus('runner-status')
-  const capability = mkStatus('capability-status')
+  const server = mkStatus('server-status', '服务端')
+  // 执行引擎状态行：与真实 index.html 的 #runner-status 对应。
+  const runner = mkStatus('runner-status', '执行引擎')
+  const capability = mkStatus('capability-status', '本机能力')
 
-  const actions = new FakeElement('section', { className: 'card actions' })
+  const statusPanel = new FakeElement('section', { className: 'panel' })
+  statusPanel.append(server, runner, capability)
+
   const buttons = {}
-  for (const cmd of ['check_update', 'open_settings', 'open_logs']) {
-    const wrap = new FakeElement('div', { className: 'action' })
-    const btn = new FakeElement('button', { dataset: { cmd } })
-    const reason = new FakeElement('p', {
-      className: 'reason',
-      dataset: { reasonFor: cmd },
-    })
-    wrap.append(btn, reason)
-    actions.append(wrap)
-    buttons[cmd] = { btn, reason }
+
+  // 服务端连接区（常显，与配对态无关）：**全页唯一的地址输入框**。
+  // 2026-12：原配对表单里的 #pair-server 已删除，地址统一在这里填。
+  // id="server-config" 必须与真实 index.html 一致（assertHtmlCoverage 反查覆盖）。
+  const serverConfig = new FakeElement('section', { id: 'server-config', className: 'panel' })
+  const serverConfigTitle = new FakeElement('h2', { className: 'line-title' })
+  const serverCurrent = new FakeElement('p', { id: 'server-current', className: 'hint' })
+  const serverUrl = new FakeElement('input', { id: 'server-url', value: '' })
+  serverConfig.append(serverConfigTitle, serverCurrent)
+  {
+    const field = new FakeElement('div', { className: 'field' })
+    field.append(serverUrl)
+    serverConfig.append(field)
   }
 
-  // 配对表单区块：id="pairing"，未配对时显示（与解除配对互斥）。
-  // 三个输入框 + 一个「立即配对」按钮。桩必须与真实 index.html 的 id 完全一致，
-  // 否则 main.ts 读不到 input.value 会静默走默认值（假绿）。
-  const pairing = new FakeElement('section', { id: 'pairing', className: 'card actions' })
-  const pairingTitle = new FakeElement('strong', { className: 'line-title' })
-  const pairServer = new FakeElement('input', { id: 'pair-server', value: '' })
+  // 配对表单区块：id="pairing"，未配对时显示。
+  // 2026-12：只剩配对码 + 设备名两个输入框（地址已移到 #server-config）。
+  // 桩必须与真实 index.html 的 id 完全一致，否则 main.ts 读不到 input.value
+  // 会静默走默认值（假绿）。
+  const pairing = new FakeElement('section', { id: 'pairing', className: 'panel' })
+  const pairingTitle = new FakeElement('h2', { className: 'line-title' })
   const pairCode = new FakeElement('input', { id: 'pair-code', value: '' })
   const pairName = new FakeElement('input', { id: 'pair-name', value: 'harness-desktop' })
-  pairing.append(pairingTitle)
-  for (const input of [pairServer, pairCode, pairName]) {
-    const field = new FakeElement('div', { className: 'field' })
-    field.append(input)
-    pairing.append(field)
-  }
+  const pairCodeField = new FakeElement('div', { className: 'field' })
+  pairCodeField.append(pairCode)
+  const pairNameField = new FakeElement('div', { className: 'field' })
+  pairNameField.append(pairName)
+  pairing.append(pairingTitle, pairCodeField, pairNameField)
   {
     const wrap = new FakeElement('div', { className: 'action' })
     const btn = new FakeElement('button', { dataset: { cmd: 'pair_device' } })
@@ -182,22 +194,20 @@ export function createDocument() {
   // 初始隐藏：真实 HTML 带 hidden，由 device_status 决定是否显示
   pairing.hidden = true
 
-  // 服务端连接配置区（2026-11 新增，替代原先的「原生登录」表单）。
-  // id="server-config" 必须与真实 index.html 一致（assertHtmlCoverage 反查覆盖）。
-  // 该区块**常显**（配对态无关），因为它承载「我在连哪台服务器」这个随时要查的事实。
-  const serverConfig = new FakeElement('section', {
-    id: 'server-config',
-    className: 'card actions',
+  // 底部操作区（id="actions"，常显）：绑定状态回显 + 保存配置 + 进入主界面 +
+  // 分隔线 + 解除配对。2026-12：原 #device-binding 面板取消，并入这里。
+  const actions = new FakeElement('section', { id: 'actions', className: 'panel' })
+  const actionsTitle = new FakeElement('h2', { className: 'line-title' })
+  const bindingStatus = new FakeElement('p', {
+    id: 'binding-status',
+    className: 'hint binding-status',
   })
-  const serverConfigTitle = new FakeElement('strong', { className: 'line-title' })
-  const serverCurrent = new FakeElement('p', { id: 'server-current', className: 'hint' })
-  const serverUrl = new FakeElement('input', { id: 'server-url', value: '' })
-  serverConfig.append(serverConfigTitle, serverCurrent)
-  {
-    const field = new FakeElement('div', { className: 'field' })
-    field.append(serverUrl)
-    serverConfig.append(field)
-  }
+  actions.append(actionsTitle, bindingStatus)
+
+  const actionGrid = new FakeElement('div', { className: 'action-grid' })
+  actions.append(actionGrid)
+
+  // 保存配置 → set_server_base_url（地址输入框在 #server-config）
   {
     const wrap = new FakeElement('div', { className: 'action' })
     const btn = new FakeElement('button', { dataset: { cmd: 'set_server_base_url' } })
@@ -206,25 +216,11 @@ export function createDocument() {
       dataset: { reasonFor: 'set_server_base_url' },
     })
     wrap.append(btn, reason)
-    serverConfig.append(wrap)
+    actionGrid.append(wrap)
     buttons['set_server_base_url'] = { btn, reason }
   }
-  // 真实 HTML 里它带 hidden，由 device_status 驱动显示（showServerConfig 恒真）。
-  serverConfig.hidden = true
 
-  // 危险操作区块（解除配对）：结构同 actions，但独立成一块以匹配真实布局。
-  // id="device-binding" 必须与真实 index.html 一致 —— assertHtmlCoverage() 会反查，
-  // 桩漏建这个 id 时 main.ts 的标题渲染会静默取不到元素（假绿）。
-  const danger = new FakeElement('section', {
-    id: 'device-binding',
-    className: 'card actions danger',
-  })
-  // 卡片标题：main.ts 会按「是否已配对」动态改写（已绑定 / 未绑定 / 状态未知）
-  const dangerTitle = new FakeElement('strong', { className: 'line-title' })
-  danger.append(dangerTitle)
-
-  // 「进入主界面」按钮（2026-11）：真实 HTML 里它在 device-binding 卡片首位。
-  // 必须在 danger 声明之后建（TDZ），位置与 index.html 结构一致（反查覆盖）。
+  // 进入主界面 → open_web_ui（与保存配置并列，互不连带 —— 需求1）
   {
     const wrap = new FakeElement('div', { className: 'action' })
     const btn = new FakeElement('button', { dataset: { cmd: 'open_web_ui' } })
@@ -233,23 +229,30 @@ export function createDocument() {
       dataset: { reasonFor: 'open_web_ui' },
     })
     wrap.append(btn, reason)
-    danger.append(wrap)
+    actionGrid.append(wrap)
     buttons['open_web_ui'] = { btn, reason }
   }
 
   // 「退出登录」已移除（2026-11）：桌面端绑定即登录、不暴露账号密码，也就不存在
   // 「已登录想退出」的独立诉求 —— 登出后壳会在下次启动用设备令牌换回会话，
   // 用户点它只会得到「什么都没发生」。想彻底断开用「解除配对」。
+  //
+  // 「检查更新 / 打开设置 / 查看日志」已移除（2026-12）：三者是壳内辅助动作，
+  // 在界面上占三个同权重按钮却与日常操作无关。桩里同样不再建模，这样
+  // 「从 HTML 到桩」的反查一旦发现残留 data-cmd 就会立刻报错（护栏生效）。
 
+  // 分隔线 + 解除配对区块（id 与 index.html 一致，反查覆盖会校验）
+  const dangerDivider = new FakeElement('div', { id: 'danger-divider', className: 'divider' })
+  actions.append(dangerDivider)
+  const unpairBlock = new FakeElement('div', { id: 'unpair-block', className: 'action' })
+  actions.append(unpairBlock)
   for (const cmd of ['unpair_device']) {
-    const wrap = new FakeElement('div', { className: 'action' })
     const btn = new FakeElement('button', { dataset: { cmd } })
     const reason = new FakeElement('p', {
       className: 'reason',
       dataset: { reasonFor: cmd },
     })
-    wrap.append(btn, reason)
-    danger.append(wrap)
+    unpairBlock.append(btn, reason)
     buttons[cmd] = { btn, reason }
   }
 
@@ -257,7 +260,7 @@ export function createDocument() {
   const foot = new FakeElement('footer', { className: 'foot' })
   foot.append(diag)
 
-  app.append(server, runner, capability, actions, pairing, serverConfig, danger, foot)
+  app.append(statusPanel, serverConfig, pairing, actions, foot)
 
   const doc = {
     readyState: 'loading',

@@ -86,14 +86,19 @@ pub async fn pair_device(
         .await
         .map_err(|e| e.to_string())?;
 
-    // 🔴 配对成功且已免登录 → 自动进入主界面（方案 A，2026-11）。
+    // 🔴 2026-12：配对成功后**不再自动跳转**主界面。
     //
-    // Cookie 已在 core 路径里写好（apply_session_grant → TauriSessionCookieSink），
-    // 此时导航过去就是已登录的主界面。决策收口在 plan_web_ui_navigation（纯函数，
-    // 已穷举单测）；signed_in=false（旧服务端未签发会话）不导航，留在基线页提示登录。
-    if crate::commands::plan_web_ui_navigation(false, resp.signed_in) {
-        navigate_to_web_ui(&app, &base);
-    }
+    // 改造前这里会 `navigate_to_web_ui`：Cookie 已写好，导航过去就是已登录的主界面。
+    // 但那让「配对」这个动作变得不可见 —— 用户点完「立即配对」，界面瞬间被换成
+    // 对话界面，既看不到「配对成功」的确认，也没机会核对设备名 / 服务端地址是否
+    // 填对（填错的话人已经被带走了，只能靠托盘绕回设置页）。
+    //
+    // 现在的口径：**配对只负责配对**，成功后停在基线页显示成功状态；要不要进主界面
+    // 由用户在底部操作区显式点「进入主界面」。
+    //
+    // ⚠️ 启动自续路径（setup 里的 reinject 分支）**保持不变**：已配对用户下次启动
+    // 仍会默认进主界面 —— 那才是日常形态，只是「刚配对完」这一下留在设置页。
+    // 决策仍收口在 plan_web_ui_navigation（纯函数），本路径只是不再消费它。
 
     if resp.supervise {
         // 与启动编排完全同源的 Bootstrap 配置（档案 / 策略重放 / 反向收敛）。

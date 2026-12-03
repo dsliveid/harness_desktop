@@ -2,19 +2,45 @@
  * 基线样式：手写 CSS，无 UI 框架、无外部字体、无图片资源。
  * 为什么这么抠：基线要进客户端二进制，体积预算 0.6MB 是硬上限（§14.5），
  * 而这张界面本身就是「兜底可见」，不需要任何视觉糖。
- * 配色沿用 harness_go web 的深色习惯（#0d1117 / #8b949e），减少割裂感。
+ *
+ * ## 2026-12 版式收敛（用户反馈「太花、很杂乱」）
+ *
+ * 改造前的噪音源与对策：
+ *   ① 三张状态卡各带一条彩色 border-left + 全大写小标题（letter-spacing +
+ *      text-transform）→ 改为**一行一个小圆点**，状态色只出现在 6px 圆点上；
+ *      标题恢复中文常规大小写（全大写对中文是无效噪声，只对拉丁字母有压迫感）。
+ *   ② 六张卡片 border-radius / padding / margin 完全一致 → 无主次。现在只有
+ *      两层：`.panel`（成组的内容容器，留白更大）与 `.action`（按钮 + 说明）。
+ *   ③ 字号出现 11 / 12 / 14 三档混排 → 收敛成 15（h1）/ 13.5（正文）/ 12（辅助）。
+ *   ④ 卡片、说明、按钮的色调各自为政 → 建立 token，语义色只用于「状态 / 危险」。
  */
 
 :root {
+  /* 配色：沿用 harness_go web 的深色习惯（#0d1117 / #8b949e），减少割裂感 */
   --bg: #0d1117;
   --surface: #161b22;
-  --border: #30363d;
+  --surface-2: #1c2129;
+  --border: #262d36;
+  --border-strong: #30363d;
   --text: #e6edf3;
   --muted: #8b949e;
   --ok: #3fb950;
   --warn: #d29922;
   --err: #f85149;
   --accent: #58a6ff;
+
+  /* 间距刻度：只允许这四档，避免随手写 7px / 9px / 13px 造成的参差 */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 20px;
+
+  /* 字号刻度 */
+  --fs-title: 15px;
+  --fs-body: 13.5px;
+  --fs-aux: 12px;
+
+  --radius: 8px;
 }
 
 * {
@@ -26,135 +52,159 @@ body {
   min-height: 100vh;
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
+  font: var(--fs-body) / 1.6 -apple-system, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
   /* 桌面壳内一般不可缩放窗口，居中限宽避免超宽屏拉成一行 */
   display: flex;
   justify-content: center;
-  padding: 32px 16px;
+  padding: 28px 16px 32px;
 }
 
 #app {
   width: 100%;
-  max-width: 640px;
+  max-width: 620px;
 }
 
+/* ============ 页头 ============ */
+
 .hd h1 {
-  margin: 0 0 4px;
-  font-size: 20px;
+  margin: 0 0 var(--sp-1);
+  font-size: var(--fs-title);
   font-weight: 600;
+  letter-spacing: 0.01em;
 }
 
 .hd .sub {
-  margin: 0 0 20px;
+  margin: 0 0 var(--sp-4);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--fs-aux);
 }
 
-.card {
+/* ============ 面板（唯一的内容分组容器） ============ */
+
+/*
+ * 为什么全用同一种容器而不是「状态卡 / 按钮卡 / 危险卡」三种：
+ * 三者视觉权重本就相同（都是信息区），差异应该由**内部排版**表达，
+ * 而不是靠不同的边框颜色与圆角去区分 —— 后者正是「花」的来源。
+ * 危险操作改用分隔线 + 危险色按钮表达（见 .btn-danger）。
+ */
+.panel {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
-  margin-bottom: 12px;
+  border-radius: var(--radius);
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+  margin-bottom: var(--sp-3);
 }
 
-.status {
-  /* 左侧色条用 data-state 驱动，状态一眼可辨 */
-  border-left: 3px solid var(--border);
-}
-
-.status[data-state="ok"] {
-  border-left-color: var(--ok);
-}
-
-.status[data-state="warn"] {
-  border-left-color: var(--warn);
-}
-
-.status[data-state="error"] {
-  border-left-color: var(--err);
-}
-
-.status[data-state="checking"] {
-  border-left-color: var(--accent);
-}
-
-.line-title {
+/* 面板内的分组小标题：常规中文，不加字距与全大写 */
+.panel .line-title,
+.panel-title {
   display: block;
-  font-size: 12px;
+  margin: 0 0 var(--sp-3);
+  font-size: var(--fs-aux);
   font-weight: 600;
-  letter-spacing: 0.02em;
   color: var(--muted);
-  text-transform: uppercase;
+}
+
+/* ============ 运行状态列表 ============ */
+
+.status-list {
+  display: flex;
+  flex-direction: column;
+}
+
+/*
+ * 每行：圆点 · 名称 · 详情。
+ * 名称固定宽度（4 个字宽）让三行的详情左端对齐 —— 不对齐时三行文字各起一行，
+ * 正是上一版看起来「散」的直接原因之一。
+ */
+.status-row {
+  display: grid;
+  grid-template-columns: 8px 4.5em 1fr;
+  align-items: baseline;
+  column-gap: var(--sp-2);
+  padding: 7px 0;
+}
+
+.status-row + .status-row {
+  border-top: 1px solid var(--border);
+}
+
+/*
+ * 状态点：唯一的语义着色点。
+ * 为什么用 6px 圆点而不是左侧整条彩色边：色条会与卡片边框叠加成"双层描边"，
+ * 三张卡并排时整页出现六条竖线；圆点只占一处，信息量相同而噪音小得多。
+ */
+.status-row .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  transform: translateY(-2px);
+}
+
+.status-row[data-state="ok"] .dot {
+  background: var(--ok);
+}
+
+.status-row[data-state="warn"] .dot {
+  background: var(--warn);
+}
+
+.status-row[data-state="error"] .dot {
+  background: var(--err);
+}
+
+.status-row[data-state="checking"] .dot {
+  /* 探测中：用主色但半透明，表达「还没有结论」而不是「已完成」 */
+  background: var(--accent);
+  opacity: 0.6;
+}
+
+.status-name {
+  color: var(--muted);
+  font-size: var(--fs-aux);
+  white-space: nowrap;
 }
 
 .line-detail {
-  margin: 4px 0 0;
+  margin: 0;
+  min-width: 0;
   word-break: break-word;
 }
 
+/*
+ * 状态行文字色调。
+ * 🔴 只有 error 用红字；正常态用常规前景色 —— 让「圆点承载状态色、文字承载
+ * 可读性」，避免一屏出现绿/黄/红三色文字（用户反馈的「花」）。
+ */
 .line-detail.is-error {
   color: var(--err);
 }
 
 .line-detail.is-ok {
-  color: var(--ok);
+  color: var(--text);
 }
 
 .line-detail.is-muted {
   color: var(--muted);
 }
 
-.actions {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.action {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
+/* ============ 表单 ============ */
 
 /*
- * 危险操作区块（解除配对）：用醒目边框与常规按钮区分开，
- * 避免用户把它当日常操作随手点 —— 它是不可逆的。
- */
-.actions.danger {
-  border-color: #8b3a3a;
-}
-
-.actions.danger button {
-  border-color: #8b3a3a;
-}
-
-.actions.danger button:hover:not(:disabled) {
-  background: #3d1f1f;
-  border-color: #d9534f;
-}
-
-.hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--muted);
-}
-
-/*
- * 配对表单的字段布局。
- *
- * 为什么 label 与输入框上下排而不是左右排：基线限宽 640px，左右排会把输入框
+ * 配对与地址配置的字段布局。
+ * 为什么 label 与输入框上下排而不是左右排：限宽 620px，左右排会把输入框
  * 挤得很窄（服务端地址本来就长）；上下排还能容下 field-hint 那行说明。
  */
 .field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-3);
 }
 
 .field label {
-  font-size: 12px;
+  font-size: var(--fs-aux);
   font-weight: 600;
   color: var(--muted);
 }
@@ -163,10 +213,10 @@ body {
   font: inherit;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   padding: 7px 10px;
-  /* 输入框内容可能是长地址，避免撑破卡片 */
+  /* 输入框内容可能是长地址，避免撑破容器 */
   min-width: 0;
 }
 
@@ -176,7 +226,7 @@ body {
 }
 
 /*
- * 输入校验不通过时的高亮（由 main.ts 按 validatePairing 的 field 挂类）。
+ * 输入校验不通过时的高亮（由 main.ts 按校验结果挂类）。
  * 用红色边框而非红色文字：错误原因已写在 reason 行里，这里只需指出是哪个框。
  */
 .field input.is-invalid {
@@ -184,55 +234,181 @@ body {
 }
 
 .field-hint {
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: var(--fs-aux);
+  line-height: 1.5;
   color: var(--muted);
 }
 
 /*
- * `hidden` 属性必须强制生效。
- * 浏览器默认样式是 `display: none`，但本文件给 .card 设了 display 相关的
- * 布局（.actions 是 flex），flex 会覆盖 hidden 的默认 display —— 若不显式声明，
- * 配对表单与解除配对区块会**同时显示**，正是要避免的自相矛盾状态。
+ * 面板首行说明（.hint）与其后的字段 / 操作之间要有分组间距。
+ * 没有这条时，「输入服务端生成的配对码…」与紧跟的「服务端地址」标签只差 4px，
+ * 看起来像同一行的两段话，用户读不出「说明 → 表单」的层级。
  */
-[hidden] {
-  display: none !important;
+.panel > .hint + .field,
+.panel > .hint + .action {
+  margin-top: var(--sp-3);
+}
+
+/* ============ 操作区 ============ */
+
+.action {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.action + .action {
+  margin-top: var(--sp-3);
+}
+
+/*
+ * 底部操作区的横向按钮组：「保存配置」与「进入主界面」并排等宽。
+ *
+ * 为什么并排而不是上下排：它们是同一层的两个并列决策（保存 / 进入），
+ * 上下排会让后者看起来是前者的「下一步」（点完保存再点进入），而实际关系是
+ * 「两个都可能点，取决于你现在想干什么」。等宽也避免了「哪个更重要」的暗示 ——
+ * 两个都由 .btn-primary 渲染，视觉权重相同，正是需求要的「分开但平等」。
+ *
+ * 窄窗口（<420px）退回上下排：两个中文四字按钮并排会挤成两行字。
+ */
+.action-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+
+.action-grid > .action + .action {
+  margin-top: 0;
+}
+
+@media (max-width: 420px) {
+  .action-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/*
+ * 绑定状态只读回显行（原「设备绑定」卡片的标题 + 文案）。
+ * 放在操作区顶部：先说明「现在是什么状态」，再列出「因此能做什么」。
+ */
+.binding-status {
+  margin: 0;
+  /* 与下方按钮组留出呼吸空间（.action-grid 自带 margin-top，这里只压底部） */
+  padding-bottom: var(--sp-1);
+}
+
+/*
+ * 状态回显的三档色调。
+ * 🔴 只有「读不出状态」与「需要重新配对」这类需要动手的情况才变色；
+ * 「已绑定」是正常态，保持 muted 即可 —— 绿色常驻会让正常界面显得在报警。
+ */
+.binding-status.is-error {
+  color: var(--err);
+}
+
+.binding-status.is-warn {
+  color: var(--warn);
+}
+
+.binding-status.is-ok {
+  color: var(--muted);
+}
+
+/* 面板内的分隔线：用于把「日常操作」与「不可逆操作」隔开，替代整块红色边框 */
+.divider {
+  height: 1px;
+  background: var(--border);
+  margin: var(--sp-4) 0 var(--sp-3);
 }
 
 button {
   font: inherit;
   color: var(--text);
-  background: #21262d;
-  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
-  padding: 8px 12px;
+  padding: 8px 14px;
   cursor: pointer;
-  text-align: left;
+  /* 按钮文字居中：基线里按钮都是短动作词，左对齐会与说明文字混在同一视觉列 */
+  text-align: center;
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
 button:hover:not(:disabled) {
-  background: #30363d;
+  background: var(--border);
   border-color: var(--accent);
+}
+
+/*
+ * 主操作（配对 / 进入主界面）：实心强调色，一屏内最多两个。
+ * 其余按钮保持次级外观 —— 「每个按钮都一样醒目」等于「没有主操作」。
+ */
+button.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #06111f;
+  font-weight: 600;
+}
+
+button.btn-primary:hover:not(:disabled) {
+  background: #79b8ff;
+  border-color: #79b8ff;
+}
+
+/*
+ * 危险操作（解除配对）：默认低调，悬停才显出危险色。
+ * 为什么不常驻红框：红色常驻会让整块区域在每一帧都抢注意力，
+ * 而用户来这里十次有九次不是要点它。
+ */
+button.btn-danger {
+  color: #ff9c96;
+  border-color: #4a2b2b;
+}
+
+button.btn-danger:hover:not(:disabled) {
+  background: #3d1f1f;
+  border-color: var(--err);
+  color: #ffc9c5;
 }
 
 /* 置灰态必须是「看起来就不能点」，而不是可点但报错 —— 见 tauriBridge 注释里的既有约定 */
 button:disabled {
   cursor: not-allowed;
-  opacity: 0.5;
+  opacity: 0.45;
 }
 
+/* 主操作置灰时不要保留实心强调色，否则置灰信息被颜色盖住 */
+button.btn-primary:disabled {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* ============ 文案 ============ */
+
+.hint {
+  margin: 0;
+  font-size: var(--fs-aux);
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+/*
+ * reason 行同时承担两个职责：
+ *   ① 置灰原因（「请输入配对码」这类前置提示）；
+ *   ② 操作反馈（「已解除配对」这类结果）。
+ * 两者默认同一 muted 色调，只在结果确有语义时换色。
+ */
 .reason {
   margin: 0;
-  min-height: 0;
-  font-size: 12px;
-  /* 默认 warn：置灰原因的常规色调（「请升级客户端」这类需要看一眼、但不是故障） */
-  color: var(--warn);
+  font-size: var(--fs-aux);
+  color: var(--muted);
 }
 
 /*
  * 操作反馈的三档色调（由 main.ts 的 applyActionResult 挂类）。
- * 🔴 与状态卡「色条 / 文字分离」同一套约定：红字只留给真故障。
+ * 🔴 与状态行「圆点 / 文字分离」同一套约定：红字只留给真故障。
  * 「配置已保存但未同步到执行引擎」是 is-warn（黄），不是 is-error。
  */
 .reason.is-ok {
@@ -251,14 +427,33 @@ button:disabled {
   display: none;
 }
 
-.foot {
-  margin-top: 8px;
+/*
+ * `hidden` 属性必须强制生效。
+ * 浏览器默认样式是 `display: none`，但本文件给 .panel / .action 设了 flex 布局，
+ * flex 会覆盖 hidden 的默认 display —— 若不显式声明，配对表单与解除配对区块会
+ * **同时显示**，正是要避免的自相矛盾状态。
+ */
+[hidden] {
+  display: none !important;
 }
 
+/* ============ 脚注 ============ */
+
+.foot {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+
+/*
+ * 诊断信息：机器可读事实（页面 URL / 运行形态 / 服务端版本），
+ * 只在排障时需要，因此压到最小字号与最低对比度，不与正文抢注意力。
+ */
 .diag {
   margin: 0;
-  font-size: 12px;
-  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #6e7681;
   word-break: break-all;
 }
 

@@ -6,11 +6,11 @@
  *   ① 能渲染（哪怕脚本挂了也有静态骨架兜住）；
  *   ② 能展示连接错误态（服务端不可达时给明确文案，绝不白屏）；
  *   ③ 能提示需要更新（壳能力缺失时按钮置灰 + reason）；
- *   ④ 能打开设置页。
+ *   ④ 能完成设备配对 / 切换服务端 / 进入主界面。
  *
  * ## 为什么全是原生 DOM
  * 体积预算 ≤0.6MB 且要被打进客户端二进制 —— 一个 React + 组件库起步就是 150KB+。
- * 这张界面只有 3 个按钮 2 个状态块，原生 DOM 足够，且零运行时依赖（不会被
+ * 这张界面只有 4 个按钮 3 个状态行，原生 DOM 足够，且零运行时依赖（不会被
  * 远程热更的依赖版本拖累）。
  *
  * ## 为什么先把骨架写在 index.html
@@ -24,8 +24,6 @@ import {
   call,
   callResult,
   hasTauriRuntime,
-  listenOpenSettings,
-  normalizeCheckUpdateResult,
   probe,
   probeMany,
   type CallResult,
@@ -63,7 +61,13 @@ function el<T extends HTMLElement>(selector: string): T | null {
   return document.querySelector<T>(selector)
 }
 
-/** 写状态卡：state 驱动左侧色条，cls 驱动文字颜色 */
+/**
+ * 写状态行：`state` 驱动左侧小圆点的颜色，`tone` 驱动详情文字的颜色。
+ *
+ * 为什么把「圆点」与「文字」拆成两档：整体色调（ok/warn/error）说明这件事的
+ * 性质，而文字是否飘红说明用户是否真的需要动手。例如「执行引擎正在重连」是
+ * warn 圆点 + 常规灰字 —— 它要人看一眼但不是故障；红字只留给真故障。
+ */
 function setStatus(
   root: HTMLElement | null,
   state: 'checking' | 'ok' | 'warn' | 'error',
@@ -128,11 +132,15 @@ async function probeServer(): Promise<ServerState> {
 
 /* ============ 能力探测与按钮门禁 ============ */
 
-/** 界面上的按钮 → 对应壳命令（单一数据源，避免 HTML 与逻辑漂移） */
+/**
+ * 界面上的按钮 → 对应壳命令（单一数据源，避免 HTML 与逻辑漂移）。
+ *
+ * 2026-12：`check_update` / `open_settings` / `open_logs` 已从界面移除，
+ * 因此不在此列 —— 它们留在 `COMMANDS` 常量里是因为壳（hd-host）仍注册这三个
+ * 命令、事件名仍是跨进程契约；只是本页不再提供入口。三者若仍列在这里，
+ * 能力探测会把「壳缺某个用不到的命令」也算进不可用项，导致整块状态变黄。
+ */
 const BUTTON_COMMANDS = [
-  COMMANDS.checkUpdate,
-  COMMANDS.openSettings,
-  COMMANDS.openLogs,
   // 进入主界面：手动兜底导航入口（配对/自续成功时壳会自动导航，这里是重试通道）。
   COMMANDS.openWebUi,
   // 服务端地址配置：旧壳没有该命令时必须置灰并说明，而不是点了才失败。
@@ -291,29 +299,20 @@ function summarizeCapability(states: Map<string, CapState>): void {
 /* ============ 诊断信息 ============ */
 
 /**
- * 诊断行已渲染过的快照（供 check_update 拿到壳版本后重绘诊断行）。
+ * 诊断行渲染入口。
  *
- * 模块级可变量是刻意的：bootstrap 只跑一次，之后的重绘来源只有按钮交互
- * （check_update），不存在并发渲染交错。
+ * 只在 bootstrap 收尾调用一次（2026-12 起没有「点按钮后重绘」的来源：
+ * 检查更新已从界面移除，壳版本不再由用户操作带入）。保留独立的 render 函数
+ * 而不再内联，是因为它同时是「不白屏」的可观测代理指标 —— 单测直接断言行内容。
  */
-let lastServer: ServerState = { kind: 'down', detail: '尚未探测' }
-let lastHasTauri = false
-/** check_update 探到的壳版本（null = 还没点过/失败，诊断行不展示）。 */
-let shellVersionSeen: string | null = null
-
 function renderDiagnostics(server: ServerState, hasTauri: boolean): void {
   const box = el<HTMLElement>('#diag')
   if (!box) return
-  lastServer = server
-  lastHasTauri = hasTauri
   const parts = [
     `页面 ${location.href}`,
     `运行形态 ${hasTauri ? '桌面客户端' : '浏览器'}`,
     `服务端 ${server.kind === 'ok' ? `v${server.version}（协议 ${server.protocol}）` : `不可达：${server.detail}`}`,
   ]
-  // 壳版本只在点过「检查更新」后出现：它是用户验证「启动的是不是最新构建」的
-  // 直接证据（对照 workspace Cargo.toml 的 version）。
-  if (shellVersionSeen) parts.push(`壳 v${shellVersionSeen}`)
   box.textContent = parts.join(' · ')
 }
 
@@ -369,7 +368,7 @@ async function renderRunnerStatus(): Promise<void> {
   setStatus(root, toneToState(d.tone), text, toneToText(d.tone))
 }
 
-/** 把相位的语义色调映射到状态卡的 `data-state`（决定左侧色条）。 */
+/** 把相位的语义色调映射到状态行的 `data-state`（决定左侧圆点颜色）。 */
 function toneToState(tone: PhaseTone): 'ok' | 'warn' | 'error' | 'checking' {
   switch (tone) {
     case 'ok':
@@ -379,7 +378,7 @@ function toneToState(tone: PhaseTone): 'ok' | 'warn' | 'error' | 'checking' {
     case 'error':
       return 'error'
     case 'muted':
-      // 中性态没有专属色条，复用 checking 的灰态。
+      // 中性态没有专属圆点色，复用 checking 的灰态。
       return 'checking'
   }
 }
@@ -389,7 +388,7 @@ function toneToState(tone: PhaseTone): 'ok' | 'warn' | 'error' | 'checking' {
  *
  * 文字只有三档（ok / error / muted），没有 warn —— 这是刻意的：
  * `backoff`（重连中）、`needs_pairing`（待配对）这类"需要人看一眼但不算故障"
- * 的状态，用灰字配黄色条的组合表达，比整行飘红更准确。红字留给真正的故障。
+ * 的状态，用灰字配黄色圆点的组合表达，比整行飘红更准确。红字留给真正的故障。
  */
 function toneToText(tone: PhaseTone): 'ok' | 'error' | 'muted' {
   switch (tone) {
@@ -418,7 +417,11 @@ function bindActions(): void {
   })
 
   // 配对表单即时校验：边输入边更新门禁，不等到点击才报错。
-  for (const id of ['#pair-server', '#pair-code', '#pair-name']) {
+  //
+  // 🔴 2026-12：`#pair-server`（配对表单里的地址框）已移除，地址统一由上方
+  // 「服务端连接」的 `#server-url` 提供。因此这里只监听配对码与设备名，
+  // 但 `#server-url` 的输入同样要驱动配对按钮的门禁（配对地址就是它）。
+  for (const id of ['#pair-code', '#pair-name']) {
     el<HTMLInputElement>(id)?.addEventListener('input', () => {
       // 配对码即时归一（转大写、去空格与连字符）。用户在输入框里看到的就是
       // 将要提交的值，避免「看着像输对了，实际带着小写字母被后端拒掉」。
@@ -449,6 +452,8 @@ function bindActions(): void {
       // 否则用户正改到一半、某次 refresh 就会把值重置回服务端地址 —— 极烦人。
       serverUrlInput.dataset['touched'] = '1'
       refreshServerUrlValidation()
+      // 🔴 这个输入框同时是「保存配置」的入参与「立即配对」的地址入参，
+      // 一次输入要同时刷新两道门禁（否则改完地址，配对按钮仍按旧地址判合法性）。
       refreshActionsWithCurrentState()
     })
     serverUrlInput.addEventListener('keydown', (ev) => {
@@ -461,19 +466,15 @@ function bindActions(): void {
     })
   }
 
-  // 服务端地址预填默认值。
-  // 为什么不只依赖 HTML 的 value 属性：远程热更下发的 HTML 未必带这个属性，
-  // 而地址留空会让用户以为「不填不行」。由 JS 兜底可确保默认值一定可见。
-  const serverInput = el<HTMLInputElement>('#pair-server')
-  if (serverInput && serverInput.value.trim() === '') {
-    serverInput.value = DEFAULT_SERVER_URL
+  // 服务端地址预填默认值（2026-12：只剩这一处地址框，故预填目标随之收敛）。
+  // 为什么不只依赖 HTML 的 placeholder：远程热更下发的 HTML 未必带该项，而
+  // 地址空着会让用户以为「不填不行」。由 JS 兜底可确保默认值一定可见。
+  if (serverUrlInput && serverUrlInput.value.trim() === '') {
+    serverUrlInput.value = DEFAULT_SERVER_URL
   }
 }
 
 const ACTION_FEEDBACK: Record<string, string> = {
-  [COMMANDS.checkUpdate]: '已请求检查更新（若壳返回新版本会另行提示）',
-  [COMMANDS.openSettings]: '已请求打开设置页',
-  [COMMANDS.openLogs]: '已请求打开日志',
   [COMMANDS.openWebUi]: '正在打开主界面…（已配对时会自动免登录直达）',
   // 服务端地址成功分支走 submitServerUrl（带壳侧返回的人话）；这里是兜底。
   [COMMANDS.setServerBaseUrl]: '已保存服务端地址',
@@ -532,13 +533,18 @@ function readPairingInput(): { code: string; name: string; serverUrl: string } {
   return {
     code: el<HTMLInputElement>('#pair-code')?.value ?? '',
     name: el<HTMLInputElement>('#pair-name')?.value ?? '',
-    serverUrl: el<HTMLInputElement>('#pair-server')?.value ?? '',
+    // 🔴 2026-12：配对表单里不再有独立地址框，配对用的地址就是「服务端连接」
+    // 里那个唯一输入框。两处填同一件事曾导致「改了上面、配对用了下面」的错配
+    // （且用户完全看不出来），现在只有一份真源。
+    serverUrl: el<HTMLInputElement>('#server-url')?.value ?? '',
   }
 }
 
 /** 清掉所有输入框的校验高亮 */
 function clearInvalidMarks(): void {
-  for (const id of ['#pair-server', '#pair-code', '#pair-name']) {
+  // `#pair-server` 已移除；地址框的校验高亮由 refreshServerUrlValidation 单独负责
+  // （它有自己的 toggle 逻辑），这里只清配对表单自己的两个框。
+  for (const id of ['#pair-code', '#pair-name']) {
     el<HTMLInputElement>(id)?.classList.remove('is-invalid')
   }
 }
@@ -560,13 +566,20 @@ function refreshPairingValidation(): string | null {
   if (result.ok) return null
 
   // 只在对应输入框上挂高亮：错误原因写在 reason 行，视觉上只需指出是哪个框
+  //
+  // 🔴 2026-12：`serverUrl` 档映射到 `#server-url`（「服务端连接」里那个唯一地址框），
+  // 因为配对表单已不再自带地址字段。它同时也被 refreshServerUrlValidation 用
+  // toggle 管着，两者判定的是同一个 normalizeServerUrl，结论一致、不会互相打架。
   const fieldId =
     result.field === 'code'
       ? '#pair-code'
       : result.field === 'name'
         ? '#pair-name'
-        : '#pair-server'
-  el<HTMLInputElement>(fieldId)?.classList.add('is-invalid')
+        : '#server-url'
+  const fieldInput = el<HTMLInputElement>(fieldId)
+  // 🔴 只标「用户已经填过但填错」的框：首屏空框就描红是纯噪音（用户还没动手，
+  // 却已经被判红），也是上一版界面「看起来很杂」的来源之一。
+  if (fieldInput && fieldInput.value.trim() !== '') fieldInput.classList.add('is-invalid')
 
   return result.reason
 }
@@ -767,17 +780,6 @@ async function handleAction(btn: HTMLButtonElement): Promise<void> {
   const result = await callResult<unknown>(cmd)
   if (!reasonBox) return
 
-  // check_update 特殊处理：它有**结构化返回体**（壳版本/通道），把版本写进
-  // 诊断行，让「run.sh 是否构建出了最新壳」可被肉眼验证 —— 这正是用户排障
-  // 「客户端版本过低误报」时的第一判据。
-  if (cmd === COMMANDS.checkUpdate && result.ok) {
-    const info = normalizeCheckUpdateResult(result.value)
-    if (info) {
-      shellVersionSeen = info.shellVersion
-      renderDiagnostics(lastServer, lastHasTauri)
-    }
-  }
-
   // 用 reason 行复用为「操作反馈」：不新增 DOM 结构，减少基线维护面。
   // 三档判定集中在 describeActionResultV2（ok / warn / error），红字只留给真故障。
   applyActionResult(cmd, result, reasonBox)
@@ -795,11 +797,17 @@ async function handleAction(btn: HTMLButtonElement): Promise<void> {
 /* ============ 设备绑定 ============ */
 
 /**
- * 读取设备绑定状态并渲染「设备绑定」卡片 + 各区块显隐。
+ * 读取设备绑定状态并渲染「操作」面板顶部的绑定状态行 + 各区块显隐。
  *
  * 🔴 这个函数的存在本身就是缺陷修复：基线界面原先从未调用 `device_status`，
  * 于是「解除配对」按钮的可点性只受能力探测控制，未配对时也照样可点。
- * 现在它同时驱动**多个互斥区块**（配对表单 / 服务端配置 / 解除配对）的显隐。
+ * 现在它同时驱动**多个互斥区块**（配对表单 / 底部操作区的解除配对按钮）的显隐。
+ *
+ * ## 2026-12：`#device-binding` 面板取消
+ *
+ * 原「设备绑定」卡片被并入底部操作区：标题文案（已绑定/未绑定/状态未知）改为
+ * 渲染到 `#binding-status` 一行只读回显 —— 用户要的是「我现在是什么状态」，
+ * 而不是一块只有一行字的卡片。`进入主界面` 与 `解除配对` 随之迁到操作区。
  *
  * @returns 当前呈现方案（供按钮门禁复用），读取失败时返回 unknown 态
  */
@@ -814,32 +822,56 @@ async function renderDeviceBinding(): Promise<ReturnType<typeof presentBond>> {
   // `parseDeviceStatus` 的 paired 分支只承载「账号/会话」这类与绑定强相关的事实。
   serverBaseUrlSeen = raw.ok ? readServerBaseUrl(raw.value) : null
 
-  // 区块显隐：未配对显示配对表单、已配对显示解除配对。
+  // 区块显隐：未配对显示配对表单。
   // 同屏同时出现「立即配对」和「解除配对」会让用户不知道该点哪个。
   const pairingSection = el<HTMLElement>('#pairing')
   if (pairingSection) pairingSection.hidden = !visibility.showPairingForm
   // 服务端连接配置：恒显示（配对态无关），它是随时可查可改的配置项。
   const serverSection = el<HTMLElement>('#server-config')
   if (serverSection) serverSection.hidden = !visibility.showServerConfig
-  const bindingSection = el<HTMLElement>('#device-binding')
-  if (bindingSection) bindingSection.hidden = !visibility.showUnpair
+
+  // 「解除配对」区块的显隐：未配对时整体隐藏（留一个灰着的解绑按钮只会让人困惑）。
+  // 2026-12：改用显式 id（#unpair-block / #danger-divider）而不是遍历 parentElement —— 
+  // DOM 相对遍历依赖结构细节，一旦有人在两者之间插个元素就会静默失效。
+  const unpairBlock = el<HTMLElement>('#unpair-block')
+  if (unpairBlock) unpairBlock.hidden = !visibility.showUnpair
+  // 分隔线与解绑区块是一组，跟着一起隐藏，否则未配对时会留下一根悬空的线
+  const dangerDivider = el<HTMLElement>('#danger-divider')
+  if (dangerDivider) dangerDivider.hidden = !visibility.showUnpair
 
   // 当前生效地址回显 + 输入框预填（只在输入框为空或用户没在编辑时预填，
   // 否则会打断正在输入的人 —— 用户改了半截地址、刷新一次就被覆盖，体验极差）。
   const currentLine = el<HTMLElement>('#server-current')
   if (currentLine) {
+    // 🔴 三档文案，不能只有「正在读取…」一档：
+    // 浏览器端（无壳）与 device_status 失败时永远读不到地址，若还写「正在读取」
+    // 就是一句永不兑现的承诺（用户会一直等）。此时如实说「读不到」并指向输入框。
     currentLine.textContent = serverBaseUrlSeen
       ? `当前连接：${serverBaseUrlSeen}`
-      : '正在读取当前服务端地址…'
+      : raw.ok
+        ? '尚未绑定设备，保存或配对后生效'
+        : '无法从客户端读取当前地址（未运行在桌面客户端内？）下方输入框的值将用于连接'
   }
   const serverInput = el<HTMLInputElement>('#server-url')
   if (serverInput && !serverInput.dataset['touched'] && serverBaseUrlSeen) {
     serverInput.value = serverBaseUrlSeen
   }
 
-  // 卡片标题：把「已绑定 / 未绑定」直接写进标题，用户不必去读下面那行小字。
-  const title = document.querySelector<HTMLElement>('#device-binding .line-title')
-  if (title) title.textContent = view.title
+  // 绑定状态只读回显：把「已绑定 / 未绑定」直接写成一句话，用户不必去读小字。
+  // 文案仍由 presentBond 生成（纯函数、已穷举单测），这里只负责落到 DOM。
+  const bindingStatus = el<HTMLElement>('#binding-status')
+  if (bindingStatus) {
+    // 🔴 两个细节：
+    // ① `presentBond` 的 title 形如「设备绑定 · 状态未知」，而这里已经处在「操作」
+    //    面板内、再说一遍「设备绑定」是冗余，故剥掉该前缀只留状态词。
+    // ② 用 " · " 而不是 "：" 连接：text 自身常以「…：xx」开头，双冒号会把一句话
+    //    切碎成看起来像三层键值对的样子（截图复核时真实发现）。
+    const bareTitle = view.title.replace(/^设备绑定\s*·\s*/, '')
+    bindingStatus.textContent = `${bareTitle} · ${view.text}`
+    // 用本元素自己的三档色调类，而不是复用 reason 行的（`toneToReasonClass` 会
+    // 挂上 `.reason` 前缀类，语义上那是「按钮反馈」，不是「状态回显」）。
+    bindingStatus.className = `hint binding-status is-${view.tone}`
+  }
 
   const reasonBox = el<HTMLElement>(`[data-reason-for="${COMMANDS.unpairDevice}"]`)
   if (reasonBox) {
@@ -850,7 +882,7 @@ async function renderDeviceBinding(): Promise<ReturnType<typeof presentBond>> {
   // 表单出现后，立即按当前（预填的）输入算一次门禁，
   // 否则「立即配对」会停在 HTML 里的初始 disabled 上，用户还以为不许点。
   if (visibility.showPairingForm) refreshPairingValidation()
-  // 服务端地址同理：显示时立即校验一次，让「保存并切换」立即反映当前输入状态。
+  // 服务端地址同理：显示时立即校验一次，让「保存配置」立即反映当前输入状态。
   if (visibility.showServerConfig) refreshServerUrlValidation()
 
   return view
@@ -941,15 +973,10 @@ export async function bootstrap(): Promise<void> {
 
   bindActions()
 
-  // 壳的「打开设置」事件联动：聚焦并滚动到设置区块（无 Tauri 环境自动 no-op）。
-  void listenOpenSettings(() => {
-    const settings = el<HTMLElement>('#settings')
-    if (settings) {
-      settings.scrollIntoView({ behavior: 'smooth', block: 'start' })
-      settings.setAttribute('tabindex', '-1')
-      settings.focus({ preventScroll: true })
-    }
-  })
+  // 2026-12：壳的「打开设置」事件（hd://open-settings）不再需要前端响应 ——
+  // 本页自身就是设置页，壳侧 open_settings 只是「主窗口前置聚焦」，不需要滚动到
+  // 某个区块（旧实现滚动到 #settings，而该 id 在 HTML 里从未存在过，纯死代码）。
+  // 壳内命令与事件名保留（跨进程契约，见 hd-host commands.rs）。
 
   // 先把能力结果落地（通常 IPC 先回），用户最快的可点反馈来自这里
   await capPromise

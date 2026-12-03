@@ -200,6 +200,10 @@ export function describePairedSuccess(raw: unknown): string {
     return label ? `${message}（已自动登录为 ${label}）` : `${message}（已自动登录）`
   }
 
-  // 合法降级：不是失败，但要提前说清下一步该做什么
-  return `${message}；尚未登录，请在打开的内置页面中登录一次`
+  // 合法降级：不是失败，但要提前说清下一步该做什么。
+  //
+  // 🔴 2026-12 措辞修正：配对成功后**不再自动打开内核页面**（见 hd-host gui.rs
+  // 的 pair_device 注释），所以不能说「请在打开的内置页面中登录一次」—— 那页
+  // 根本没被打开，用户会去找一个不存在的窗口。改为指路「进入主界面」按钮。
+  return `${message}；尚未登录，请点下方「进入主界面」后登录一次`
 }

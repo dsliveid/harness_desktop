@@ -1304,29 +1304,37 @@ pub fn open_settings_event_name() -> &'static str {
     OPEN_SETTINGS_EVENT
 }
 
-/* ============ 主界面导航（2026-11：配对后自动进入服务端 Web UI） ============ */
+/* ============ 主界面导航（2026-11 引入，2026-12 收窄为「仅启动自续」） ============ */
 
 /// 导航决策（纯函数，可穷举单测）。
 ///
 /// ## 为什么要一个纯函数而不是在 gui.rs 里写 if
 ///
-/// 「该不该自动跳到主界面」横跨**三条异步路径**（配对成功 / 启动自续成功 /
+/// 「该不该自动跳到主界面」曾横跨**三条异步路径**（配对成功 / 启动自续成功 /
 /// 手动按钮），规则散在 GUI 层会重演 `device_status.online` 改造前的困境：
 /// 三处手写三套口径。收口成纯函数后，穷举单测把规则钉死成一份。
 ///
-/// ## 规则
+/// ## 规则（2026-12 变更：配对成功不再导航）
 ///
 /// | 场景 | 输入 | 决策 |
 /// |---|---|---|
-/// | 配对成功且已免登录 | `signed_in=true` | **导航**（Cookie 刚写好，直接进主界面） |
-/// | 配对成功但未免登录 | `signed_in=false` | 不导航（去了是登录墙，留在基线页提示登录） |
 /// | 启动自续：会话仍有效 | `replayed=true` | **导航**（已登录，启动即主界面） |
 /// | 启动自续：设备令牌换新成功 | `replayed=true` | **导航**（同上） |
 /// | 启动自续：无会话/被清 | `replayed=false` | 不导航（服务端不可达或未登录，留基线页） |
+/// | 配对成功 | **不再调用本函数** | 不导航：停在基线页显示成功状态，由用户点「进入主界面」 |
 /// | 手动按钮 | 不走本函数 | 恒导航（用户显式意图，失败也只是原页不动） |
+///
+/// 🔴 为什么配对路径退出了本函数：用户点完「立即配对」界面就被换走，既看不到
+/// 配对成功的确认，也没机会核对刚填的设备名与服务端地址是否正确 —— 填错时人
+/// 已经被带到别处，只能靠托盘绕回设置页。配对与「进入对话界面」是两个动作，
+/// 不该由一次点击连带完成（前端「保存配置」「进入主界面」现已拆成两个按钮）。
 ///
 /// 🔴 `Cleared(_)` 一律不导航：清会话通常意味着服务端不可达（Network）或需要
 /// 重新登录/配对——此时跳转只会给用户一个 401 页或白屏。
+///
+/// 保留 `signed_in` 形参而不改成单参：它是历史调用契约的一部分（旧壳/旧测试按
+/// 两参调用），且语义上「已登录」依然是导航的必要条件之一 —— 只是 2026-12 起
+/// 已无调用点会传它，保留以免未来再有路径需要时又改一次签名。
 pub fn plan_web_ui_navigation(replayed: bool, signed_in: bool) -> bool {
     replayed || signed_in
 }
@@ -2381,11 +2389,61 @@ mod tests {
     #[test]
     fn web_ui_navigation_covers_all_paths() {
         // 穷举（见 plan_web_ui_navigation 文档表格）：
-        // 配对成功免登录 / 启动自续成功 → 导航；未免登录、自续失败 → 留基线页。
-        assert!(plan_web_ui_navigation(false, true), "配对成功免登录应导航");
+        // 启动自续成功 → 导航；自续失败 → 留基线页。
+        //
+        // 🔴 2026-12：配对成功不再走本函数（配对只负责配对，成功后就停在基线页
+        // 显示状态）。故原先的 `plan_web_ui_navigation(false, true)` 断言已删除 ——
+        // 保留它会让「配对后自动跳转」这条已废弃的行为看起来仍是契约。
         assert!(plan_web_ui_navigation(true, false), "自续成功（Replayed/Renewed）应导航");
         assert!(plan_web_ui_navigation(true, true), "双真恒导航");
-        assert!(!plan_web_ui_navigation(false, false), "未登录且自续失败不导航（登录墙/白屏保护）");
+        assert!(!plan_web_ui_navigation(false, false), "无自续且未登录不导航（登录墙/白屏保护）");
+    }
+
+    #[test]
+    fn pairing_no_longer_triggers_navigation() {
+        // 回归护栏：这一条把 2026-12 的产品口径钉死 —— 配对成功**不得**自动进主界面。
+        //
+        // 判据用源码文本断言（而不是行为断言）：`pair_device` 是 Tauri command，
+        // 需要 AppHandle + HostState 才能跑起来，单元测试里无法实例化。而这里
+        // 要防的恰恰是「有人把那段 navigate 调用又加回去」这种回归，所以直接
+        // 断言该函数体的**代码行**里不存在对 navigate_to_web_ui 的调用。
+        let src = include_str!("gui.rs");
+        let start = src.find("pub async fn pair_device").expect("找不到 pair_device 定义");
+        // 从函数头截到下一个 `#[tauri::command]`（pair_device 之后的第一个命令）
+        let rest = &src[start..];
+        let end = rest
+            .find("#[tauri::command]")
+            .expect("pair_device 之后应当还有其它 command");
+        let raw_body = &rest[..end];
+
+        // 🔴 必须先剥掉注释行再断言：函数体内的说明性注释**会提到**这些名字
+        // （「改造前这里会 navigate_to_web_ui」正好是记录变更原因的必要文字）。
+        // 不剥离就会把文档当成违例，得到一条永远为红、只能删注释才能过的假测试
+        // （本轮真实踩到：第一版直接 contains 断言，被自己的注释判红）。
+        let code_only: String = raw_body
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                !(t.starts_with("//") || t.starts_with("*") || t.starts_with("/*"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            !code_only.contains("navigate_to_web_ui("),
+            "🔴 pair_device 里又出现了 navigate_to_web_ui 调用：配对成功后不应自动跳转主界面\n\
+             （口径见 plan_web_ui_navigation 文档与 2026-12 需求：配对只显示成功状态）"
+        );
+        assert!(
+            !code_only.contains("plan_web_ui_navigation("),
+            "🔴 pair_device 里又出现了 plan_web_ui_navigation 调用：该决策函数现仅用于启动自续"
+        );
+        // 反向护栏：守护循环必须还在（删掉它会回归「绑定成功但引擎已停止」）
+        assert!(
+            code_only.contains("resp.supervise"),
+            "🔴 pair_device 的 supervise 守护分支被误删：配对后 Runner 将由守护循环接管，\n\
+             缺失会导致「绑定成功但执行引擎永久停止」"
+        );
     }
 
     #[test]
