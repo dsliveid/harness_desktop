@@ -352,3 +352,297 @@ fn baseline_artifact_is_not_stale_when_present() {
          否则壳内运行的仍是旧包，改动看起来「完全没生效」。"
     );
 }
+
+/// 🔴 「返回设置界面」必须只有一个导航实现（2026-12 空白页事故的纪律守卫）。
+///
+/// ## 事故回顾（为什么需要一条源码级断言）
+///
+/// 同一件事（导航回基线页）曾有三份**各自维护**的实现：
+/// 1. IPC `open_baseline`；
+/// 2. 托盘菜单 `on_menu_event`；
+/// 3. `sign_out` 的「自动回基线页」。
+///
+/// 三份都只做 `Url::parse(snapshot)` + `navigate`，都**没有**校验快照语义。
+/// 于是当快照被写成 `about:blank` 时，三条路一起把窗口导到空白页 ——
+/// 修一处不够，必须三处都改。这类「同一判据多份拷贝」的伤，光靠单元测试
+/// 覆盖不到（测试只覆盖被抽出来的纯函数），必须在源码层面禁止新的拷贝出现。
+///
+/// ## 断言方式
+///
+/// `gui.rs` 去掉注释后，`w.navigate(` 只允许出现在 `navigate_to_baseline`
+/// 这一个函数里。新增导航点必须走它，否则本测试失败。
+///
+/// ⚠️ 必须先剥注释再断言：本项目踩过「源码断言被自身说明性注释判红」的坑
+/// （见 2026-12 设置页三条需求落地的记录）。
+#[test]
+fn baseline_navigation_has_single_implementation() {
+    let src = read_to_string("src/gui.rs");
+    let stripped = strip_rust_comments(&src);
+
+    // 定位唯一允许的实现函数体起点。
+    let occurrences: Vec<usize> = stripped
+        .match_indices("w.navigate(")
+        .map(|(idx, _)| idx)
+        .collect();
+
+    assert!(
+        !occurrences.is_empty(),
+        "🔴 gui.rs 里找不到任何 w.navigate( 调用。若导航已迁走，请同步更新本守卫。"
+    );
+
+    // navigate_to_baseline 的函数体区间（见 fn_body_range 的文档）
+    let (fn_start, fn_end) = fn_body_range(&stripped, "fn navigate_to_baseline(")
+        .expect("gui.rs 里找不到 navigate_to_baseline：统一导航实现被删了？");
+    let body_end = fn_end;
+
+    // 「导航到主界面」是**另一件事**（目标是远程页，不是基线页），允许存在，
+    // 但必须发生在 navigate_to_web_ui 的区间内 —— 故这里只查「基线导航是否重复」：
+    // 若某个 w.navigate( 落在 navigate_to_baseline 之外，再看它是否属于
+    // navigate_to_web_ui；只有两者都不属时才判红。
+    let (web_ui_start, web_ui_end) = fn_body_range(&stripped, "fn navigate_to_web_ui(")
+        .expect("gui.rs 里找不到 navigate_to_web_ui：导航到主界面的实现被删了？");
+
+    for idx in occurrences {
+        let in_baseline = idx > fn_start && idx < body_end;
+        let in_web_ui = idx > web_ui_start && idx < web_ui_end;
+        assert!(
+            in_baseline || in_web_ui,
+            "🔴 gui.rs 在 navigate_to_baseline / navigate_to_web_ui 之外出现了裸 \
+             `w.navigate(` 调用（偏移 {idx}）。\n\
+             这违反「返回设置界面只有一份实现」的纪律，真实后果是 2026-12 的\n\
+             「点设置按钮/托盘都跳到空白页」—— 三份拷贝同时中毒（IPC、托盘、\n\
+             sign_out、set_server_base_url），且单元测试覆盖不到拷贝点。\n\
+             请改为调用 navigate_to_baseline。"
+        );
+    }
+}
+
+/// 🔴 导航链路**禁止**调用阻塞式 WebView getter（2026-12 卡死事故的纪律守卫）。
+///
+/// ## 事故回顾
+///
+/// 上一轮修「空白页」时，我在 `navigate_to_baseline` 里加了
+/// `let before = w.url();` / `let after = w.url();` 用于日志。结果用户反馈：
+/// **对话进行中点设置按钮，整个程序卡死**。
+///
+/// 根因（证据链已逐层核实）：
+/// 1. `WebviewWindow::url()` → `Webview::url()` → `webview_getter!(WebviewMessage::Url)`
+///    （`tauri/src/webview/mod.rs` / `tauri-runtime-wry/src/lib.rs`）；
+/// 2. 该宏是 `send_user_message(...)?; rx.recv()` —— **阻塞等待回包**；
+/// 3. `open_baseline` 当时是**同步** command，跑在主线程；主线程既在阻塞等回包，
+///    又是唯一能跑 WebView2 COM 消息泵、处理该消息并回包的线程；
+/// 4. 对话进行中 WebView 正忙（渲染 SSE 流式输出），回包更慢 → 自锁死。
+///
+/// ## 断言方式
+///
+/// 剥注释后，`navigate_to_baseline` 的函数体内**不得**出现 `.url()` /
+/// `WebviewMessage::Url` 这类阻塞式 getter。
+/// 需要「当前页面 URL」时应改由 `on_page_load` 事件回调提供（参数直接传入，零阻塞）。
+///
+/// `set_focus` / `navigate` / `eval` 都是**发布式**调用（不等回包），不在禁止之列。
+#[test]
+fn baseline_navigation_must_not_call_blocking_webview_getters() {
+    let src = read_to_string("src/gui.rs");
+    let stripped = strip_rust_comments(&src);
+
+    let (fn_start, fn_end) = fn_body_range(&stripped, "fn navigate_to_baseline(")
+        .expect("gui.rs 里找不到 navigate_to_baseline：统一导航实现被删了？");
+    let body = &stripped[fn_start..fn_end];
+
+    // 阻塞式 getter 的两种写法都要拦（写法可能因绑定名不同而变化）。
+    let forbidden = [".url()", "WebviewMessage::Url"];
+    for pat in forbidden {
+        assert!(
+            !body.contains(pat),
+            "🔴 navigate_to_baseline 里出现了阻塞式 WebView getter `{pat}`。\n\
+             \n\
+             为什么这是致命的：`WebviewWindow::url()` 不是读缓存，而是通过\n\
+             `getter!` 宏 send 消息后 `rx.recv()` **阻塞等待回包**\n\
+             （tauri-runtime-wry 的 getter! / webview_getter! 宏）。\n\
+             \n\
+             本函数由同步 command 在主线程调用，而主线程正是唯一能跑 WebView2\n\
+             消息泵、处理该消息并回包的人 —— 主线程自己等自己。\n\
+             对话进行中 WebView 忙于渲染时，就表现为「点设置按钮整个程序卡死」。\n\
+             \n\
+             正确做法：需要当前页面 URL 时，改用 `Builder::on_page_load` 事件\n\
+             回调（url 由调用方作为参数直接传入，零阻塞）；或只依赖已落定的\n\
+             快照 / 配置。日志不要为了「更详细」而引入阻塞调用。"
+        );
+    }
+}
+
+/// 🔴 全局纪律：`gui.rs` 生产代码**任何位置**都不得调用阻塞式 WebView getter。
+///
+/// ## 为什么把范围从「单个函数」扩大到「整个文件」
+///
+/// 上一条测试只守 `navigate_to_baseline`。但这类伤的本质是「**谁在什么线程上调用**」，
+/// 而 `gui.rs` 里多数 command 仍是**同步**的（跑在主线程）。只要有人在其中任何一处
+/// 为了打日志而取一次 `w.url()` / `w.inner_size()` / `w.is_maximized()`，
+/// 就可能在 WebView 繁忙时复现同一个卡死。
+///
+/// 与其逐个函数加守卫（必然漏），不如对整个文件的**生产代码**一刀切禁止。
+/// 真要读这些值，正确姿势是：从 `on_page_load` 等事件回调拿（参数已传入），
+/// 或把 command 改成 `async` 后再读。
+///
+/// ⚠️ 注释里出现 `w.url()` 是允许的（本模块文档大量引用它作为反面教材）——
+/// 故必须先 `strip_rust_comments` 再断言。
+#[test]
+fn gui_production_code_avoids_blocking_webview_getters() {
+    let src = read_to_string("src/gui.rs");
+    let stripped = strip_rust_comments(&src);
+
+    // 阻塞式 getter 的完整清单（都走 getter! 宏：send + rx.recv()）。
+    // 只列**窗口/WebView 句柄**上的方法；不列 AppHandle 的纯内存访问器。
+    let blocking = [
+        ".url()",
+        ".inner_size()",
+        ".outer_size()",
+        ".inner_position()",
+        ".outer_position()",
+        ".is_maximized()",
+        ".is_minimized()",
+        ".is_focused()",
+        ".is_visible()",
+        ".is_resizable()",
+        ".is_decorated()",
+        ".is_always_on_top()",
+        ".scale_factor()",
+        ".title()",
+        ".theme()",
+        ".cookies()",
+        "WebviewMessage::Url",
+    ];
+
+    let mut hits: Vec<String> = Vec::new();
+    // 逐行扫描而非全文字符串查找：`payload.url()` 是 `PageLoadPayload` 的
+    // **纯内存字段访问器**（值早已在事件参数里），与阻塞式 `w.url()` 无关。
+    // 全局字符串查找分不清二者，会误报 —— 本仓库首次运行就误报了 on_page_load 那行。
+    for (lineno, line) in stripped.lines().enumerate() {
+        for pat in blocking {
+            let Some(pos) = line.find(pat) else { continue };
+            // 白名单：接收者是 `payload`（事件参数）时不拦 —— 它是值访问器。
+            // 其它接收者（w / webview / window 等句柄）一律拦。
+            if line[..pos].ends_with("payload") {
+                continue;
+            }
+            hits.push(format!("`{pat}` @ gui.rs:{}", lineno + 1));
+        }
+    }
+
+    assert!(
+        hits.is_empty(),
+        "🔴 gui.rs 的生产代码里出现了阻塞式 WebView getter：\n  {}\n\
+         \n\
+         这些方法都通过 `getter!` 宏 `send + rx.recv()` **阻塞等待来事件循环回包**。\n\
+         而 gui.rs 里多数 `#[tauri::command]` 是同步的（跑在主线程），主线程同时\n\
+         又是唯一能跑 WebView2 消息泵、回包的人 —— 主线程自己等自己。\n\
+         真实后果（2026-12 已发生两次）：对话进行中点设置按钮 → 整个程序卡死。\n\
+         \n\
+         正确做法：\n\
+         1. 需要「当前页面 URL」→ 用 `Builder::on_page_load` 回调（参数直接传入）；\n\
+         2. 需要窗口尺寸/状态 → 把 command 改成 `async`，或由前端通过 IPC 传入；\n\
+         3. 纯日志需求 → 宁可不打这一行，也不要引入阻塞调用。",
+        hits.join("\n  ")
+    );
+}
+
+/// 提取 `fn <name>(` 所在函数体的字节区间 `[start, end)`。
+///
+/// 从函数名处起，找到**缩进为 0 的 `}`**（顶层闭括号）作为结束 ——
+/// 用缩进判据而非「第一个 \n}\n」：函数体内可能含嵌套块（match/if），
+/// 简单截断会漏判后半段，而守卫测试要守的正是「后半段有没有违规调用」。
+fn fn_body_range(src: &str, signature: &str) -> Option<(usize, usize)> {
+    let start = src.find(signature)?;
+    let end = src[start..]
+        .lines()
+        .scan(start, |offset, line| {
+            let line_start = *offset;
+            *offset += line.len() + 1;
+            Some((line_start, line))
+        })
+        .skip(1)
+        .find(|(_, line)| *line == "}")
+        .map(|(line_start, _)| line_start)
+        .unwrap_or(src.len());
+    Some((start, end))
+}
+
+/// 剥掉 Rust 源码里的行注释与块注释，返回等长占位（保留偏移）。
+///
+/// 保留长度是刻意的：断言里用的是**字节偏移区间**，若剥注释时改变长度，
+/// 偏移关系就失真（同文件内的判断会全部错位）。
+fn strip_rust_comments(src: &str) -> String {
+    let bytes: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut in_line = false;
+    let mut in_block = false;
+    // 是否处于字符串字面量内（不处理 raw string：本仓库尚未在 gui.rs 使用，
+    // 若引入需同步扩展；注释里出现的 `w.navigate(` 已在下方被剥离）。
+    let mut in_str = false;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        let next = bytes.get(i + 1).copied();
+
+        if in_line {
+            if c == '\n' {
+                in_line = false;
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_block {
+            if c == '*' && next == Some('/') {
+                in_block = false;
+                out.push_str("  ");
+                i += 2;
+                continue;
+            }
+            out.push(if c == '\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+
+        if in_str {
+            out.push(c);
+            if c == '\\' {
+                // 转义：把下一个字符原样带出，避免 `\"` 提前结束字符串。
+                if let Some(n) = next {
+                    out.push(n);
+                    i += 2;
+                    continue;
+                }
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if c == '/' && next == Some('/') {
+            in_line = true;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if c == '/' && next == Some('*') {
+            in_block = true;
+            out.push_str("  ");
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+        }
+
+        out.push(c);
+        i += 1;
+    }
+
+    out
+}

@@ -36,7 +36,12 @@ thiserror = "1"
 # 因此用 zeroize（它内部做了 volatile 写 + 编译器屏障）。
 zeroize = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# `registry` 是 `Layer::with_filter`（分层订阅者）与 `EnvFilter` 组合的前提：
+# 没有它，`fmt::layer().with_filter(...)` 直接编译失败（E0599）。
+# 2026-12 加它只为一件事：让**文件层**能关掉 ANSI（`.with_ansi(false)`），
+# 而控制台层保留彩色 —— 单层 `.and()` 双写会把手写 ANSI 码写进日志文件，
+# 用户用记事本打开是满屏乱码，落盘就失去意义了。
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 # 仅配对用（设计文档 §14.3 明确许可）：把 device_token 从 HTTP 响应直接接进
 # DeviceToken(zeroize)，避免令牌经过 WebView 的 JS 堆。
 # 用 rustls 而非 native-tls：免去 Windows 上对 OpenSSL/schannel 的构建依赖。

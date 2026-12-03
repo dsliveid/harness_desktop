@@ -46,6 +46,8 @@
 // 注册快捷方式的方案，而不是牺牲自派生。
 #![deny(unsafe_code)]
 
+use std::sync::Mutex;
+
 fn main() {
     // 🔴 分流必须放在最前面（GUI 初始化之前），见模块文档。
     if is_runner_mode(std::env::args().skip(1)) {
@@ -94,23 +96,108 @@ where
 
 /// 初始化 tracing（默认 `info`，可用 `RUST_LOG` 覆盖）。
 ///
-/// 不引入 `tracing-subscriber` 到 lib 依赖里：只有 bin 需要它，
-/// 放在这里能让库使用方自由选择日志后端。
+/// ## 为什么必须**同时写文件**（2026-12 排障教训）
+///
+/// 曾经这里只写 stderr。GUI 由 `Start-Process` / 双击启动时**没有控制台**，
+/// 于是「返回设置界面跳到空白页」这类问题在用户侧零线索，只能靠猜 —— 而我
+/// 第一轮猜错了（以为是 ACL），因为壳侧根本没留任何可见痕迹。
+///
+/// 现在双写：stderr（开发时直接看）+ `%APPDATA%\harness_desktop\logs\host.log`
+/// （用户能把文件发回来）。文件打开失败只降级为「仅 stderr」，绝不阻止 GUI 启动
+/// —— 判定标准是「界面能不能开」，日志是附带能力。
+///
+/// 不引入 `tracing-appender`：为一条落盘需求拖入新依赖不值得，`Mutex<File>`
+/// 加一个 2MB 截断已经够用（本进程日志量很小，主要记录启动/导航/守护事件）。
+///
+/// ## 为什么用 **两层 subscriber** 而不是 `.and()` 拼一个
+///
+/// 第一版用 `stderr.and(file)` 单层双写，实测导出的 host.log 里全是
+/// `\u{1b}[2m` / `\u{1b}[32m` 这类 **ANSI 转义码** —— 终端里好看，用记事本
+/// 打开却是满屏乱码，而「用户能把日志发回来」正是落盘的全部意义。
+///
+/// 现在分两层：控制台层保留 ANSI（开发体验不变），文件层显式
+/// `.with_ansi(false)`（纯文本，任何编辑器可读）。两层共享同一个 filter。
 fn tracing_subscriber_init() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // GUI 进程的日志走 stderr（console 子系统下随宿主控制台输出；经管道拉起时
-    // 由父进程的 ring 收集）。RUST_LOG 可覆盖级别，缺省 info。
-    // 2026-11-11 联调教训：这里长期是占位实现，GUI 内 spawn 失败时**零线索**
-    // （无日志、无弹窗、子进程静默消失），排查只能靠猜。排障信息是产品能力。
+    // ⚠️ 必须用 `prelude::*` 而不是分别 import `layer::SubscriberExt` +
+    // `util::SubscriberInitExt`：`Layer::with_filter` 是 **prelude 里 re-export
+    // 的扩展 trait**（`layer::Layer` 的固有方法集里没有它），首次写成前者时
+    // 编译报 E0599「no method named with_filter」。
+    use tracing_subscriber::prelude::*;
     use tracing_subscriber::EnvFilter;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    // 控制台层：ANSI 默认开（stderr 是终端时彩色，重定向到文件时 tracing 自身会
+    // 判断，不额外处理）。
+    let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .try_init()?;
+        .with_filter(filter.clone());
+
+    match file_writer() {
+        Some(writer) => {
+            // 文件层：关掉 ANSI 与时间戳的彩色分段，得到纯文本。
+            let file_layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(writer)
+                .with_filter(filter);
+            tracing_subscriber::registry()
+                .with(stderr_layer)
+                .with(file_layer)
+                .try_init()?;
+        }
+        None => {
+            tracing_subscriber::registry()
+                .with(stderr_layer)
+                .try_init()?;
+        }
+    }
+
     tracing::info!("hd-host 启动（版本 {}）", env!("CARGO_PKG_VERSION"));
+    if let Some(path) = log_file_path() {
+        tracing::info!(log_file = %path.display(), "日志已同时写入文件");
+    }
     Ok(())
 }
+
+/// 日志文件路径（`%APPDATA%\harness_desktop\logs\host.log`）。
+///
+/// 与 `commands::log_dir()` 同源：那里是「打开日志目录」按钮的目标，
+/// 两处必须一致，否则用户按提示找不到文件。
+fn log_file_path() -> Option<std::path::PathBuf> {
+    hd_host::commands::log_dir().map(|d| d.join("host.log"))
+}
+
+/// 打开日志文件并做一次「超 2MB 就清空」的粗粒度轮转。
+///
+/// 为什么用清空而不是 rename：单文件、无并发写者（仅本进程），rename 会留下
+/// 一堆 `host.log.1/2/3`，用户上报时反而不知道该发哪份。2MB 足够容纳数月事件。
+fn file_writer() -> Option<FileWriter> {
+    let path = log_file_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    // 轮转：超过 2MB 就截断重写（保留最新，历史不重要，重要的是「有」）。
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_BYTES {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    Some(Mutex::new(file))
+}
+
+/// 文件写手类型别名。
+///
+/// ⚠️ 必须是 `Mutex<File>` 而**不是** `Arc<Mutex<File>>`：
+/// `tracing_subscriber` 只为 `Mutex<W>` 直接实现了 `MakeWriter`
+/// （`Arc<W>` 的实现要求 `&W: io::Write`，而 `File` 的 `Write` 需要 `&mut`，
+/// 两者对不上 —— 我第一版就写成了 Arc，编译直接报 E0277）。
+type FileWriter = Mutex<std::fs::File>;
 
 #[cfg(test)]
 mod tests {

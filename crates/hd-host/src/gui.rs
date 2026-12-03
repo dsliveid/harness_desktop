@@ -16,6 +16,10 @@ use tauri::{Manager, State};
 
 // 别名导入：下面定义的 `#[tauri::command] fn` 与纯逻辑函数同名，
 // 直接 `use` 会冲突。用 `core_` 前缀反而让「这层只是转发」更明显。
+use crate::baseline_url::{
+    dev_port_from_dev_url, is_usable_baseline_url, looks_like_local_baseline, prod_shell_origin,
+    resolve_snapshot, should_capture_on_page_load,
+};
 use crate::boot_state::BootUiState;
 use crate::commands::start_pairing_real as core_start_pairing_real;
 use crate::commands::ReinjectOutcome as core_reinject_outcome;
@@ -326,15 +330,10 @@ pub async fn sign_out(
     let base = cookie_base_url();
     core_sign_out(&state, &base).map_err(err_str)?;
 
-    // 自动回基线页（登录入口）。复用 open_baseline 的逻辑（快照导航）。
-    if let Some(w) = app.get_webview_window("main") {
-        if let Some(u) = baseline_url_snapshot(&app) {
-            if let Ok(parsed) = url::Url::parse(&u) {
-                if let Err(e) = w.navigate(parsed) {
-                    tracing::warn!(error = %e, "登出后回基线页失败（会话已清，不影响登出）");
-                }
-            }
-        }
+    // 自动回基线页（登录入口）。走统一实现（快照校验 + 自愈 + 落盘日志），
+    // 不再自己 parse + navigate —— 那正是 2026-12 空白页事故的第二个复制点。
+    if let Err(reason) = navigate_to_baseline(&app) {
+        tracing::warn!(reason = %reason, "登出后回基线页失败（会话已清，不影响登出）");
     }
     Ok(())
 }
@@ -555,9 +554,9 @@ pub async fn sign_in(
 
 /// 返回基线页（契约三：从服务端 Web UI 回到设置/登录界面）。
 ///
-/// 双通道之一（另一条是托盘菜单，不依赖 IPC）。目标地址用**启动时快照**的
-/// 基线页 URL（dev 是 localhost:1420、prod 是壳内 asset 协议地址，二者写死
-/// 必错其一）。
+/// 双通道之一（另一条是托盘菜单，不依赖 IPC）。两条通道**共用**
+/// [`navigate_to_baseline`]，目标地址用启动时落定的基线页快照
+/// （dev 是 localhost:1420、prod 是壳内 asset 协议地址，二者写死必错其一）。
 ///
 /// 🔴 **失败必须返回 Err，绝不「假成功」**（2026-11 修正）。
 ///
@@ -566,43 +565,248 @@ pub async fn sign_in(
 /// 跳转成功，页面却纹丝不动；叠加前端 `if (!promise)` 的真值误判，最终表现为
 /// 「浮标点了毫无反应，且永远不隐藏」的死钮，且日志只在壳侧可见，极难排查。
 ///
-/// 现在的语义：**只有真的发起导航才 Ok**；其余一律 Err(可读原因)，
-/// 让前端能据 `ok === false` 隐藏浮标并 console 带出原因。
+/// 🔴 **2026-12 空白页事故**：快照曾因 setup 时序拿到 `about:blank`，
+/// 而本函数只校验「能 parse」——`about:blank` 必然 parse 成功、`navigate` 必然 Ok，
+/// 于是返回 Ok 而窗口真的变成空白页，前端还认为成功。现在地址必须过
+/// [`is_usable_baseline_url`] 语义闸门（见 crate::baseline_url 模块文档）。
+///
+/// 🔴 **2026-12 卡死事故**：本函数曾是**同步** command（跑在主线程），而它调用的
+/// 链路里有阻塞式 `w.url()` getter → 主线程自己等自己 → 「对话中点设置按钮卡死」。
+/// 现改为 `async`：Tauri 会把 async command 放到 tokio 工作线程上跑，
+/// 即便将来又不小心引入阻塞调用，也不会把 UI 线程钉死（双保险）。
 #[tauri::command]
-pub fn open_baseline(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn open_baseline(app: tauri::AppHandle) -> Result<(), String> {
+    navigate_to_baseline(&app)
+}
+
+/// 「返回设置界面」的**唯一**导航实现（IPC 与托盘共用）。
+///
+/// ## 为什么必须统一成一个函数
+///
+/// 两条通道曾各写一份 parse + navigate。修 IPC 那份时不会想到托盘那份，
+/// 2026-11 的「失败仍返回 Ok」和 2026-12 的「about:blank 也能导航」都是
+/// 各自维护留下的伤口。收成一个函数后，判据只有一处，日志也只有一处。
+///
+/// ## 🔴 铁律：本函数**绝不能**调用 `w.url()`
+///
+/// 2026-12 卡死事故（本次复发的直接原因）：
+///
+/// `WebviewWindow::url()` **不是**本地读缓存，而是 `webview_getter!(WebviewMessage::Url)`
+/// —— send 一条消息给事件循环，然后 **`rx.recv()` 阻塞等待**回包
+/// （见 `tauri-runtime-wry` 的 `getter!` 宏）。而本函数由**同步 command** 调用，
+/// 同步 command 跑在主线程；主线程正是那个必须处理该消息、回包、
+/// 维持 WebView2 COM 消息泵的线程。
+///
+/// 于是在「对话进行中」（WebView 正忙于渲染 SSE 流式回复）时点设置按钮：
+/// 主线程发消息 → 阻塞等回包 → 回包需要主线程跑消息泵 → **自己等自己** → 卡死。
+///
+/// 修复纪律：导航路径只依赖**已落定的快照**与**配置**（纯内存/纯配置读），
+/// 需要「当前页面 URL」的地方改用 `on_page_load` 事件留下的快照，或干脆不取。
+/// 详见 `tests/config_guard.rs::baseline_navigation_must_not_call_blocking_webview_getters`。
+///
+/// ## 日志策略（排障刚需）
+///
+/// 目标值与最终判定都打 info/warn。GUI 日志经 `main.rs` 双写到
+/// `%APPDATA%\harness_desktop\logs\host.log`，用户能把文件直接发回来。
+fn navigate_to_baseline(app: &tauri::AppHandle) -> Result<(), String> {
     let Some(w) = app.get_webview_window("main") else {
+        tracing::warn!("[baseline] 主窗口不存在，无法返回设置界面");
         return Err("主窗口不存在".to_string());
     };
+    // set_focus 是**发布式**调用（不等待回包），安全。
     let _ = w.set_focus();
 
-    let Some(u) = baseline_url_snapshot(&app) else {
-        // 无快照（极端时序：setup 尚未写入）。此前「仅聚焦后报成功」是错的：
-        // 若窗口其实已停在服务端 Web UI，聚焦等于什么都没发生。
-        tracing::warn!("无基线页快照，无法返回设置界面");
-        return Err("无基线页快照（应用可能刚启动，请稍后重试或从托盘菜单返回）".to_string());
+    // 快照为空/不可用时**现场重算一次**：可能 setup 时序没写入（见 ensure_baseline_snapshot）。
+    // ⚠️ 这里的 ensure_baseline_snapshot 内部也**不再**读 w.url()（见其文档）。
+    let snapshot = baseline_url_snapshot(app).filter(|u| is_usable_baseline_url(u));
+    let target = match snapshot {
+        Some(u) => u,
+        None => {
+            let recovered = ensure_baseline_snapshot(app);
+            match recovered {
+                Some(u) => {
+                    tracing::warn!(recovered_url = %u, "快照缺失/不可用，已现场重算");
+                    u
+                }
+                None => {
+                    tracing::warn!(
+                        "无可用基线页快照（既非本地基线页、配置里也没有 devUrl）"
+                    );
+                    return Err(
+                        "无可用基线页快照（应用可能刚启动，请稍后重试或从托盘菜单返回）"
+                            .to_string(),
+                    );
+                }
+            }
+        }
     };
 
-    let parsed = url::Url::parse(&u).map_err(|e| {
-        tracing::warn!(error = %e, "基线页地址非法，无法导航返回");
+    tracing::info!(target_url = %target, "返回设置界面：开始导航");
+
+    let parsed = url::Url::parse(&target).map_err(|e| {
+        tracing::warn!(target = %target, error = %e, "基线页地址非法，无法导航返回");
         format!("基线页地址非法：{e}")
     })?;
 
     w.navigate(parsed).map_err(|e| {
-        tracing::warn!(error = %e, "返回基线页失败（保留当前页面）");
+        tracing::warn!(target = %target, error = %e, "返回基线页失败（保留当前页面）");
         format!("导航到基线页失败：{e}")
     })?;
 
-    tracing::info!("已返回基线页（设置界面）");
+    // ⚠️ 这里**不再**读 `w.url()` 复核（那正是卡死点，见函数头铁律）。
+    // 复核交给 `on_page_load` 事件 —— 它会在新页面开始加载时打日志，
+    // 时序上比「navigate 刚返回就同步问 WebView」更晚也更可靠。
+    tracing::info!(target = %target, "已发起返回基线页导航（等待页面加载事件确认）");
     Ok(())
 }
 
-/// 基线页 URL 快照的存取（启动 setup 时写入一次，之后只读）。
+/// 基线页 URL 快照的**读取**（只读访问器）。
 ///
 /// 为什么放 `open_baseline` 旁边：快照与消费必须同源维护，分散到 setup 的
 /// 闭包里会漂移（dev 与 prod 的地址形态不同，写死必错其一）。
 fn baseline_url_snapshot(app: &tauri::AppHandle) -> Option<String> {
     app.try_state::<HostState>()
         .and_then(|st| st.baseline_url.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// 基线页 URL 快照的**建立/修复**（可重复调用，幂等）。
+///
+/// ## 这里修的是 2026-12 空白页事故的根因
+///
+/// 旧实现只在 setup 里做一次 `if let Ok(u) = w.url() { 写入 }`，且**零校验**。
+/// 而 setup 执行时机是 `WebviewWindowBuilder::from_config(...).build()?` 刚返回
+/// （见 tauri 的 `app::setup`：先循环 build 窗口，再调用用户 setup 闭包）。
+/// 此刻 WebView2 的初始导航还在飞，`w.url()` 返回 `about:blank` 是常态，
+/// 于是快照被写成 `about:blank`，两条「返回设置界面」通道都导航到空白页。
+///
+/// 现在做三件事：
+/// 1. 读窗口 URL，但**先过语义闸门**（`resolve_snapshot`：本地基线页优先，
+///    不可信才回落配置里的 `devUrl`）；
+/// 2. 回落的 `devUrl` 同样要过闸门（prod 构建下 `devUrl` 被 Tauri 忽略，
+///    那里窗口地址是唯一真相）；
+/// 3. 结果为空就**不写**，并留 warn —— 宁可「暂无快照」，也绝不写入毒值。
+///
+/// 幂等性让它可以被 `open_baseline` 在导航前现场再调一次（自愈）。
+///
+/// ## ⚠️ `devUrl` 回落只在 dev 构建成立
+///
+/// `tauri.conf.json` 里的 `build.devUrl` 在 prod 构建中**依然存在于配置对象**里
+/// （`#[cfg(dev)]` 只影响 Tauri 内部 `get_app_url` 的选择，不影响我们读配置）。
+/// 若不加门控就回落到它，prod 包会把快照写成 `http://localhost:1420`，
+/// 而 prod 根本没有这个 dev server —— 「返回设置界面」会跳到一个连不上的地址，
+/// 又是一次「点了没反应」。故这里用 [`tauri::is_dev`] 把回落限制在 dev 构建，
+/// prod 则改用平台规范 origin（[`prod_shell_origin`]）作为确定答案。
+///
+/// ## 🔴 绝不在本函数里读 `w.url()`（2026-12 卡死事故）
+///
+/// 旧版本这里读了 `w.url()` 作为「窗口最贴近事实」的来源。但它是**阻塞式**
+/// getter（`webview_getter!` = send + `rx.recv()`），而本函数会被
+/// `navigate_to_baseline` 在**同步 command（主线程）**里调用 —— 主线程一边阻塞
+/// 等回包，一边又是唯一能跑消息泵回包的人，于是「对话中点设置按钮」直接卡死。
+///
+/// 现在**只从配置推导**（纯内存读，零阻塞）：
+/// - dev 构建 → `devUrl`（确定答案）；
+/// - prod 构建 → [`prod_shell_origin`]（平台规范 origin，确定答案）。
+///
+/// 「窗口真实 URL」这条来源改由 [`capture_baseline_on_page_load`] 提供 ——
+/// 那是事件回调，url 由调用方直接传入，不需要反向询问 WebView。
+fn ensure_baseline_snapshot(app: &tauri::AppHandle) -> Option<String> {
+    let dev_url = if tauri::is_dev() {
+        app.config()
+            .build
+            .dev_url
+            .as_ref()
+            .map(|u| u.to_string())
+    } else {
+        None
+    };
+    let dev_port = dev_port_from_dev_url(
+        app.config()
+            .build
+            .dev_url
+            .as_ref()
+            .map(|u| u.to_string())
+            .as_deref(),
+    );
+    // dev 与 prod 的兜底互斥：只给当前构建模式那一个。
+    let prod_origin = if tauri::is_dev() {
+        None
+    } else {
+        Some(prod_shell_origin())
+    };
+
+    // ⚠️ 第 1 参数传 None：**不询问 WebView**（见函数头铁律）。
+    let resolved = resolve_snapshot(None, dev_url.as_deref(), dev_port, prod_origin);
+
+    let Some(state) = app.try_state::<HostState>() else {
+        tracing::warn!("[baseline] HostState 不可用，无法写入基线页快照");
+        return resolved;
+    };
+
+    match resolved {
+        Some(u) => {
+            *state.baseline_url.write().unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
+            tracing::info!(
+                baseline_url = %u,
+                dev_url = ?dev_url,
+                dev_port,
+                "基线页快照已落定（供「返回设置界面」用，来源：配置推导）"
+            );
+            Some(u)
+        }
+        None => {
+            // 绝不写入毒值：这是旧实现的错误 —— 写 about:blank 还打印成功日志。
+            tracing::warn!(
+                dev_url = ?dev_url,
+                dev_port,
+                "无法确定基线页地址，暂不写快照（等待页面加载事件或下次调用）"
+            );
+            None
+        }
+    }
+}
+
+/// 页面开始加载时的快照落定（`Builder::on_page_load` 回调）。
+///
+/// ## 为什么需要这个钩子（而不是只在 setup 抓一次）
+///
+/// setup 时刻窗口 URL 常是 `about:blank`；真正可信的时机是**页面开始加载**，
+/// 此时 `payload.url()` 已是即将加载的目标地址。用它补快照，天然规避时序竞态。
+///
+/// ## 为什么只在「快照尚不可用」时写
+///
+/// 用户进主界面后，远程页（`http://<server>:5611`）也会触发 page load。
+/// 若无条件覆盖，快照会变成远程页地址 → 「返回设置界面」把窗口导航回远程页，
+/// 退化成「点了没反应」。`should_capture_on_page_load` 用
+/// `looks_like_local_baseline` 把这类事件挡在外面。
+fn capture_baseline_on_page_load(app: &tauri::AppHandle, page_url: &str) {
+    // 这里**可以**直接用配置里的 devUrl 取端口：本函数的判据只用于「判断某个
+    // URL 是不是本地基线页」，而 prod 下的基线页是 `tauri://` / `tauri.localhost`
+    // 形态，`looks_like_local_baseline` 对它们**短路返回 true**，根本不看端口。
+    // 故不存在 ensure_baseline_snapshot 里那种「prod 回落到 devUrl」的风险。
+    let dev_url = app
+        .config()
+        .build
+        .dev_url
+        .as_ref()
+        .map(|u| u.to_string());
+    let dev_port = dev_port_from_dev_url(dev_url.as_deref());
+
+    let existing = baseline_url_snapshot(app);
+    if !should_capture_on_page_load(existing.as_deref(), page_url, dev_port) {
+        // 远程页加载 / 快照已可用：都不该改快照。仅在「快照仍不可用且本次是
+        // 远程页」时留一条 debug 级日志，避免正常进主界面的日志噪音。
+        if !looks_like_local_baseline(page_url, dev_port) {
+            tracing::debug!(page_url, ?existing, "页面加载事件不是本地基线页，跳过快照");
+        }
+        return;
+    }
+
+    if let Some(state) = app.try_state::<HostState>() {
+        *state.baseline_url.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(page_url.to_string());
+        tracing::info!(page_url, ?existing, "页面加载事件补齐基线页快照");
+    }
 }
 
 /// 服务端地址配置（查看当前 / 修改为新地址）。
@@ -631,16 +835,13 @@ pub async fn set_server_base_url(
     // 凭据被清空 = 本机已回到「未配对」，必须把窗口带回基线页配对入口。
     // 否则用户会停在一个连不上的主界面上，还得自己找出口（而远程页面的
     // 浮标依赖 ACL，见 build.rs 的 AppManifest 说明，不能作为唯一通道）。
+    //
+    // 走统一实现（navigate_to_baseline）：这是第三份曾经各自 parse+navigate 的
+    // 拷贝，同样会在快照中毒时把窗口导到空白页。
     if resp.requires_repair {
-        if let Some(w) = app.get_webview_window("main") {
-            if let Some(u) = baseline_url_snapshot(&app) {
-                if let Ok(parsed) = url::Url::parse(&u) {
-                    if let Err(e) = w.navigate(parsed) {
-                        // 导航失败不影响配置生效：用户仍可用托盘「返回设置界面」。
-                        tracing::warn!(error = %e, "切换服务端后回基线页失败");
-                    }
-                }
-            }
+        if let Err(reason) = navigate_to_baseline(&app) {
+            // 导航失败不影响配置生效：用户仍可用托盘「返回设置界面」。
+            tracing::warn!(reason = %reason, "切换服务端后回基线页失败");
         }
     }
 
@@ -692,6 +893,23 @@ pub fn run() -> tauri::Result<()> {
             open_baseline,
             set_server_base_url
         ])
+        // 🔴 页面加载钩子：基线页快照的**正解时机**（2026-12 空白页事故的收口）。
+        //
+        // 为什么不在 setup 里抓好就行：setup 紧接窗口 `build()?` 执行，WebView2
+        // 的首次导航仍在飞行中，`w.url()` 常返回 `about:blank`（详见
+        // ensure_baseline_snapshot 的文档）。而本回调拿到的 `payload.url()`
+        // 就是**即将加载的目标地址**，时序上天然正确。
+        //
+        // 只在「快照尚不可用」且「确实加载的是本地基线页」时写入 —— 用户进主界面
+        // 后远程页也会触发本回调，无条件覆盖会把快照变成远程页地址，
+        // 让「返回设置界面」退化成「导航回自己」。
+        .on_page_load(|webview, payload| {
+            // 只关心主窗口：将来若加入多窗口（关于框等），它们的加载不该动快照。
+            if webview.label() != "main" {
+                return;
+            }
+            capture_baseline_on_page_load(webview.app_handle(), payload.url().as_str());
+        })
         .setup(|app| {
             // 🔴 会话 Cookie 通道注入：把 user_token 作为 hg_sess 写进 WebView，
             // 让内嵌的 Web UI 免登录。
@@ -801,26 +1019,18 @@ pub fn run() -> tauri::Result<()> {
                 .show_menu_on_left_click(true)
                 .tooltip("harness_desktop")
                 .on_menu_event(|app, event| match event.id().as_ref() {
-                    // 与 IPC 的 `open_baseline` 走同一份快照导航逻辑：
-                    // 两个消费点必须同源，否则 dev/prod 地址形态差异会各自写死出错。
-                    "open_baseline" => {
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.set_focus();
+                    // 与 IPC 的 `open_baseline` 走**同一个函数**（navigate_to_baseline）：
+                    // 两个消费点必须同源。曾经各写一份 parse+navigate，导致
+                    // 2026-11「失败仍返回 Ok」和 2026-12「about:blank 也照样导航」
+                    // 两处伤口都要分别修 —— 收成一个函数后判据只有一处。
+                    "open_baseline" => match navigate_to_baseline(app) {
+                        Ok(()) => tracing::info!("托盘：已返回基线页（设置界面）"),
+                        Err(reason) => {
+                            // 托盘没有 IPC 回包通道，用户拿不到 toast：日志是唯一线索，
+                            // 故必须把可读原因完整打出来（会落盘到 host.log）。
+                            tracing::warn!(reason = %reason, "托盘：返回基线页失败");
                         }
-                        if let Some(u) = baseline_url_snapshot(app) {
-                            if let (Ok(parsed), Some(w)) =
-                                (url::Url::parse(&u), app.get_webview_window("main"))
-                            {
-                                match w.navigate(parsed) {
-                                    Ok(()) => tracing::info!("托盘：已返回基线页（设置界面）"),
-                                    Err(e) => tracing::warn!(error = %e, "托盘：返回基线页失败"),
-                                }
-                            }
-                        } else {
-                            // 无快照（极端时序）不该静默：至少把窗口拉出来给用户看到。
-                            tracing::warn!("托盘：无基线页快照，无法返回设置界面");
-                        }
-                    }
+                    },
                     "quit" => {
                         tracing::info!("托盘：用户请求退出");
                         app.exit(0);
@@ -835,19 +1045,20 @@ pub fn run() -> tauri::Result<()> {
 
             // 🔴 基线页 URL 快照（契约三）：`open_baseline` 的导航目标。
             //
-            // 为什么必须在 setup 快照：dev 是 `http://localhost:1420`、prod 是
-            // 壳内 asset 协议地址 —— 形态由构建模式决定，事后推导必错其一。
-            // 窗口此刻必然还停在基线页（首次导航只发生在异步编排之后）。
-            let baseline_app = app.handle().clone();
-            if let Some(w) = baseline_app.get_webview_window("main") {
-                if let Ok(u) = w.url() {
-                    if let Some(state) = baseline_app.try_state::<HostState>() {
-                        *state.baseline_url.write().unwrap_or_else(|e| e.into_inner()) =
-                            Some(u.to_string());
-                        tracing::info!(url = %u, "已快照基线页地址（供返回设置用）");
-                    }
-                }
-            }
+            // ## 这里曾是「返回设置界面 → 空白页」的根因（2026-12）
+            //
+            // 旧实现：`if let Ok(u) = w.url() { 写入 u }` —— 零校验的盲写。
+            // 而 setup 的执行时机是窗口 `build()?` 刚返回（tauri 的 app::setup
+            // 先循环建窗口、再调用户闭包），此时 WebView2 的初始导航还在飞行中，
+            // `w.url()` 常常就是 `about:blank`。于是快照 = about:blank，
+            // 两条通道（页面浮标 IPC / 托盘菜单）都导航到空白页。
+            //
+            // 更坏的是它当时还打印「已快照基线页地址」：假成功日志让排障
+            // 彻底跑偏（看日志以为地址是对的）。
+            //
+            // 现在走 ensure_baseline_snapshot：过语义闸门 + devUrl 回落 + 绝不写毒值。
+            // 另有 Builder::on_page_load 在页面真正开始加载时补齐（时序正解）。
+            ensure_baseline_snapshot(app.handle());
 
             // 🔴 启动编排：把「已配对」变成「Runner 在跑」。
             //
