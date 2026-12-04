@@ -21,6 +21,11 @@ tracing = "0.1"
 # 以下按设计文档 §14.3 预留（后续 fs.glob / fs.grep / 原子写要用），当前未使用但不算重型依赖
 walkdir = "2"
 globset = "0.4"
+# grep（`fs_grep`）用它做正则检索。⚠️ 新增依赖说明：`regex` 已在工作区依赖树内
+# （`globset` 的传递依赖，见 Cargo.lock），因此**零新增传递依赖**，只是把它提为直接依赖
+# 以便 `RegexBuilder::size_limit` 这类防回溯的 API 可用。它不引入任何网络/IO 能力，
+# 不违反本 crate「无网络依赖」的红线。
+regex = "1"
 tempfile = "3"
 dirs = "5"
 

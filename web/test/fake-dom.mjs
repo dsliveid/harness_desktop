@@ -13,13 +13,19 @@
 
 /** 元素桩。classList 由 className 推导，避免维护两份状态 */
 class FakeElement {
-  constructor(tag, { id = '', className = '', dataset = {}, value = '' } = {}) {
+  constructor(tag, { id = '', className = '', dataset = {}, value = '', disabled = false } = {}) {
     this.tagName = tag.toUpperCase()
     this.id = id
     this.className = className
     this.dataset = { ...dataset }
     this.textContent = ''
-    this.disabled = false
+    /**
+     * `disabled` 属性。
+     * 2026-12：`#server-url` 在已配对时由 main.ts 置为 disabled（地址锁定），
+     * 因此桩必须支持构造期初值与运行期读写 —— 否则「未配对可编辑」这类断言
+     * 永远拿到 undefined，测试假绿。
+     */
+    this.disabled = disabled
     /** `<input>` 的当前值（受控于测试，main.ts 会读写它） */
     this.value = value
     /**
@@ -151,35 +157,27 @@ export function createDocument() {
   const statusPanel = new FakeElement('section', { className: 'panel' })
   statusPanel.append(server, runner, capability)
 
+  /** 命令名 → { btn, reason }（供测试直接对准某个按钮断言） */
   const buttons = {}
 
-  // 服务端连接区（常显，与配对态无关）：**全页唯一的地址输入框**。
-  // 2026-12：原配对表单里的 #pair-server 已删除，地址统一在这里填。
-  // id="server-config" 必须与真实 index.html 一致（assertHtmlCoverage 反查覆盖）。
-  const serverConfig = new FakeElement('section', { id: 'server-config', className: 'panel' })
-  const serverConfigTitle = new FakeElement('h2', { className: 'line-title' })
-  const serverCurrent = new FakeElement('p', { id: 'server-current', className: 'hint' })
-  const serverUrl = new FakeElement('input', { id: 'server-url', value: '' })
-  serverConfig.append(serverConfigTitle, serverCurrent)
-  {
-    const field = new FakeElement('div', { className: 'field' })
-    field.append(serverUrl)
-    serverConfig.append(field)
-  }
-
-  // 配对表单区块：id="pairing"，未配对时显示。
-  // 2026-12：只剩配对码 + 设备名两个输入框（地址已移到 #server-config）。
+  // 设备配对表单：id="pairing"，未配对时显示。
+  // 2026-12 第二轮：**服务端地址是本表单的第一项**（#server-url），
+  // 之后才是配对码与设备名。地址此前在独立的 #server-config 面板里，已合并进来。
   // 桩必须与真实 index.html 的 id 完全一致，否则 main.ts 读不到 input.value
   // 会静默走默认值（假绿）。
   const pairing = new FakeElement('section', { id: 'pairing', className: 'panel' })
   const pairingTitle = new FakeElement('h2', { className: 'line-title' })
+  const serverUrl = new FakeElement('input', { id: 'server-url', value: '', disabled: false })
   const pairCode = new FakeElement('input', { id: 'pair-code', value: '' })
   const pairName = new FakeElement('input', { id: 'pair-name', value: 'harness-desktop' })
+  const serverUrlField = new FakeElement('div', { className: 'field' })
+  serverUrlField.append(serverUrl)
   const pairCodeField = new FakeElement('div', { className: 'field' })
   pairCodeField.append(pairCode)
   const pairNameField = new FakeElement('div', { className: 'field' })
   pairNameField.append(pairName)
-  pairing.append(pairingTitle, pairCodeField, pairNameField)
+  // 🔴 顺序即契约：地址必须是第一项（main.ts 不依赖顺序，但测试要能断言这一点）
+  pairing.append(pairingTitle, serverUrlField, pairCodeField, pairNameField)
   {
     const wrap = new FakeElement('div', { className: 'action' })
     const btn = new FakeElement('button', { dataset: { cmd: 'pair_device' } })
@@ -194,8 +192,19 @@ export function createDocument() {
   // 初始隐藏：真实 HTML 带 hidden，由 device_status 决定是否显示
   pairing.hidden = true
 
-  // 底部操作区（id="actions"，常显）：绑定状态回显 + 保存配置 + 进入主界面 +
-  // 分隔线 + 解除配对。2026-12：原 #device-binding 面板取消，并入这里。
+  // 已配对时的地址只读回显区块（#bound-server）。与 #pairing 互斥显示。
+  const boundServer = new FakeElement('section', { id: 'bound-server', className: 'panel' })
+  const boundServerTitle = new FakeElement('h2', { className: 'line-title' })
+  const serverCurrent = new FakeElement('p', { id: 'server-current', className: 'hint' })
+  boundServer.append(boundServerTitle, serverCurrent)
+  // 初始隐藏：真实 HTML 带 hidden，由 serverAddressEditable 取反控制
+  boundServer.hidden = true
+
+  // 底部操作区（id="actions"，常显）：绑定状态回显 + 进入主界面 +
+  // 分隔线 + 解除配对。
+  // 🔴 2026-12 第二轮：「保存配置」按钮已移除（地址随配对保存），
+  // 因此 #set_server_base_url 不再建模 —— assertHtmlCoverage 会反查，
+  // HTML 若残留该 data-cmd 会立刻报错（护栏）。
   const actions = new FakeElement('section', { id: 'actions', className: 'panel' })
   const actionsTitle = new FakeElement('h2', { className: 'line-title' })
   const bindingStatus = new FakeElement('p', {
@@ -204,23 +213,7 @@ export function createDocument() {
   })
   actions.append(actionsTitle, bindingStatus)
 
-  const actionGrid = new FakeElement('div', { className: 'action-grid' })
-  actions.append(actionGrid)
-
-  // 保存配置 → set_server_base_url（地址输入框在 #server-config）
-  {
-    const wrap = new FakeElement('div', { className: 'action' })
-    const btn = new FakeElement('button', { dataset: { cmd: 'set_server_base_url' } })
-    const reason = new FakeElement('p', {
-      className: 'reason',
-      dataset: { reasonFor: 'set_server_base_url' },
-    })
-    wrap.append(btn, reason)
-    actionGrid.append(wrap)
-    buttons['set_server_base_url'] = { btn, reason }
-  }
-
-  // 进入主界面 → open_web_ui（与保存配置并列，互不连带 —— 需求1）
+  // 进入主界面 → open_web_ui
   {
     const wrap = new FakeElement('div', { className: 'action' })
     const btn = new FakeElement('button', { dataset: { cmd: 'open_web_ui' } })
@@ -229,7 +222,7 @@ export function createDocument() {
       dataset: { reasonFor: 'open_web_ui' },
     })
     wrap.append(btn, reason)
-    actionGrid.append(wrap)
+    actions.append(wrap)
     buttons['open_web_ui'] = { btn, reason }
   }
 
@@ -237,9 +230,11 @@ export function createDocument() {
   // 「已登录想退出」的独立诉求 —— 登出后壳会在下次启动用设备令牌换回会话，
   // 用户点它只会得到「什么都没发生」。想彻底断开用「解除配对」。
   //
-  // 「检查更新 / 打开设置 / 查看日志」已移除（2026-12）：三者是壳内辅助动作，
-  // 在界面上占三个同权重按钮却与日常操作无关。桩里同样不再建模，这样
-  // 「从 HTML 到桩」的反查一旦发现残留 data-cmd 就会立刻报错（护栏生效）。
+  // 「检查更新 / 打开设置 / 查看日志」已移除（2026-12 第一轮）：三者是壳内辅助动作，
+  // 在界面上占三个同权重按钮却与日常操作无关。
+  //
+  // 「保存配置」（set_server_base_url）已移除（2026-12 第二轮）：地址只在配对时
+  // 填写、配对成功即由壳写进配对档案，本页不再需要独立保存入口。
 
   // 分隔线 + 解除配对区块（id 与 index.html 一致，反查覆盖会校验）
   const dangerDivider = new FakeElement('div', { id: 'danger-divider', className: 'divider' })
@@ -260,7 +255,8 @@ export function createDocument() {
   const foot = new FakeElement('footer', { className: 'foot' })
   foot.append(diag)
 
-  app.append(statusPanel, serverConfig, pairing, actions, foot)
+  // 🔴 顺序与 index.html 一致：运行状态 → 设备配对 → 已配对地址回显 → 操作
+  app.append(statusPanel, pairing, boundServer, actions, foot)
 
   const doc = {
     readyState: 'loading',

@@ -28,10 +28,10 @@ use crate::commands::{
     device_status as core_device_status, get_workspace_roots as core_get_workspace_roots,
     log_dir as core_log_dir, open_web_ui_target as core_open_web_ui_target,
     reinject_session_cookie as core_reinject_session_cookie, runner_status as core_runner_status,
-    set_workspace_roots_and_push as core_set_workspace_roots_and_push,
-    sign_out as core_sign_out, start_pairing as core_start_pairing,
-    unpair_device as core_unpair_device, DeviceStatusResponse, HostState, ListCommandsResponse,
-    RunnerStatusResponse, SessionCookieSink, StartPairingResponse, UnpairResult, WorkspaceRootsResult,
+    set_workspace_roots_and_push as core_set_workspace_roots_and_push, sign_out as core_sign_out,
+    start_pairing as core_start_pairing, unpair_device as core_unpair_device, DeviceStatusResponse,
+    HostState, ListCommandsResponse, RunnerStatusResponse, SessionCookieSink, StartPairingResponse,
+    UnpairResult, WorkspaceRootsResult,
 };
 
 /// 便于前端统一处理错误：Tauri 的 `Result<_, E>` 要求 `E: Serialize`，
@@ -323,10 +323,7 @@ const SESSION_COOKIE_NAME: &str = "hg_sess";
 /// 服务端主界面上（此时已带失效 Cookie，只会看到登录墙），而登录表单在基线页。
 /// 回基线页失败不阻断登出（会话已清，界面只是少了导航）。
 #[tauri::command]
-pub async fn sign_out(
-    app: tauri::AppHandle,
-    state: State<'_, HostState>,
-) -> Result<(), String> {
+pub async fn sign_out(app: tauri::AppHandle, state: State<'_, HostState>) -> Result<(), String> {
     let base = cookie_base_url();
     core_sign_out(&state, &base).map_err(err_str)?;
 
@@ -437,7 +434,10 @@ fn navigate_to_web_ui(app: &tauri::AppHandle, base_url: &str) {
 /// 每一段失败都只降级不报错：用户要么免登直达，要么看到服务端登录页，
 /// 绝不白屏。
 #[tauri::command]
-pub fn open_web_ui(app: tauri::AppHandle, state: tauri::State<'_, HostState>) -> Result<(), String> {
+pub fn open_web_ui(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, HostState>,
+) -> Result<(), String> {
     let target = core_open_web_ui_target().ok_or_else(|| "无法确定服务端地址".to_string())?;
     let url = prepare_web_ui_entry(&state, &target);
     navigate_to_web_ui(&app, &url);
@@ -629,9 +629,7 @@ fn navigate_to_baseline(app: &tauri::AppHandle) -> Result<(), String> {
                     u
                 }
                 None => {
-                    tracing::warn!(
-                        "无可用基线页快照（既非本地基线页、配置里也没有 devUrl）"
-                    );
+                    tracing::warn!("无可用基线页快照（既非本地基线页、配置里也没有 devUrl）");
                     return Err(
                         "无可用基线页快照（应用可能刚启动，请稍后重试或从托盘菜单返回）"
                             .to_string(),
@@ -665,8 +663,12 @@ fn navigate_to_baseline(app: &tauri::AppHandle) -> Result<(), String> {
 /// 为什么放 `open_baseline` 旁边：快照与消费必须同源维护，分散到 setup 的
 /// 闭包里会漂移（dev 与 prod 的地址形态不同，写死必错其一）。
 fn baseline_url_snapshot(app: &tauri::AppHandle) -> Option<String> {
-    app.try_state::<HostState>()
-        .and_then(|st| st.baseline_url.read().unwrap_or_else(|e| e.into_inner()).clone())
+    app.try_state::<HostState>().and_then(|st| {
+        st.baseline_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    })
 }
 
 /// 基线页 URL 快照的**建立/修复**（可重复调用，幂等）。
@@ -712,11 +714,7 @@ fn baseline_url_snapshot(app: &tauri::AppHandle) -> Option<String> {
 /// 那是事件回调，url 由调用方直接传入，不需要反向询问 WebView。
 fn ensure_baseline_snapshot(app: &tauri::AppHandle) -> Option<String> {
     let dev_url = if tauri::is_dev() {
-        app.config()
-            .build
-            .dev_url
-            .as_ref()
-            .map(|u| u.to_string())
+        app.config().build.dev_url.as_ref().map(|u| u.to_string())
     } else {
         None
     };
@@ -745,7 +743,10 @@ fn ensure_baseline_snapshot(app: &tauri::AppHandle) -> Option<String> {
 
     match resolved {
         Some(u) => {
-            *state.baseline_url.write().unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
+            *state
+                .baseline_url
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
             tracing::info!(
                 baseline_url = %u,
                 dev_url = ?dev_url,
@@ -784,12 +785,7 @@ fn capture_baseline_on_page_load(app: &tauri::AppHandle, page_url: &str) {
     // URL 是不是本地基线页」，而 prod 下的基线页是 `tauri://` / `tauri.localhost`
     // 形态，`looks_like_local_baseline` 对它们**短路返回 true**，根本不看端口。
     // 故不存在 ensure_baseline_snapshot 里那种「prod 回落到 devUrl」的风险。
-    let dev_url = app
-        .config()
-        .build
-        .dev_url
-        .as_ref()
-        .map(|u| u.to_string());
+    let dev_url = app.config().build.dev_url.as_ref().map(|u| u.to_string());
     let dev_port = dev_port_from_dev_url(dev_url.as_deref());
 
     let existing = baseline_url_snapshot(app);
@@ -803,8 +799,10 @@ fn capture_baseline_on_page_load(app: &tauri::AppHandle, page_url: &str) {
     }
 
     if let Some(state) = app.try_state::<HostState>() {
-        *state.baseline_url.write().unwrap_or_else(|e| e.into_inner()) =
-            Some(page_url.to_string());
+        *state
+            .baseline_url
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(page_url.to_string());
         tracing::info!(page_url, ?existing, "页面加载事件补齐基线页快照");
     }
 }
@@ -847,8 +845,6 @@ pub async fn set_server_base_url(
 
     Ok(resp)
 }
-
-
 
 /// 组装并运行 Tauri 应用。
 ///
@@ -999,8 +995,7 @@ pub fn run() -> tauri::Result<()> {
                         None::<&str>,
                     )
                     .map_err(|e| e.to_string())?,
-                    &tauri::menu::PredefinedMenuItem::separator(app)
-                        .map_err(|e| e.to_string())?,
+                    &tauri::menu::PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?,
                     &tauri::menu::MenuItem::with_id(
                         app,
                         "quit",

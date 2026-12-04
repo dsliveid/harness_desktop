@@ -1,4 +1,4 @@
-﻿//! Tauri command 薄壳（对齐 `docs/桌面端架构与功能设计.md` §17.3）。
+//! Tauri command 薄壳（对齐 `docs/桌面端架构与功能设计.md` §17.3）。
 //!
 //! ## 分层原则：纯逻辑与 GUI 解耦
 //!
@@ -530,13 +530,9 @@ impl ReinjectOutcome {
     ///
     /// `Replayed` 不算改变：它写回的是同一份 Cookie，刷新只会白白多一次加载。
     pub fn page_should_reload(self) -> bool {
-        matches!(
-            self,
-            ReinjectOutcome::Renewed | ReinjectOutcome::Cleared(_)
-        )
+        matches!(self, ReinjectOutcome::Renewed | ReinjectOutcome::Cleared(_))
     }
 }
-
 
 /// 配对码允许的字符集与长度（服务端生成的格式契约）。
 const PAIR_CODE_MIN_LEN: usize = 6;
@@ -800,12 +796,18 @@ impl HostState {
 
     /// 记录会话失效原因（续期失败时写，登录成功后由 `apply_session_grant` 清空）。
     pub fn set_session_invalid(&self, fault: Option<SessionFault>) {
-        *self.session_invalid.write().unwrap_or_else(|e| e.into_inner()) = fault;
+        *self
+            .session_invalid
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = fault;
     }
 
     /// 当前会话失效原因（`None` = 没有失效事实）。
     pub fn session_invalid(&self) -> Option<SessionFault> {
-        *self.session_invalid.read().unwrap_or_else(|e| e.into_inner())
+        *self
+            .session_invalid
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1030,11 +1032,7 @@ pub fn renew_failure_fault(err: &crate::pairing::PairingError) -> SessionFault {
 }
 
 /// ③：清本地会话与 Cookie（**设备绑定不动**），并记下失效原因。
-fn clear_local_session(
-    state: &HostState,
-    base_url: &str,
-    fault: SessionFault,
-) -> ReinjectOutcome {
+fn clear_local_session(state: &HostState, base_url: &str, fault: SessionFault) -> ReinjectOutcome {
     // ① 清会话令牌 —— 不写 Cookie，避免 WebView 继续拿失效凭据撞登录墙。
     if let Err(e) = state.user_vault_ref().clear_user_token() {
         // 清不掉也不能影响启动；至少要保证不把过期令牌再写进 Cookie。
@@ -1194,7 +1192,6 @@ pub fn plan_baseline_stage(paired: bool, signed_in: bool) -> BaselineStage {
     }
     BaselineStage::SignedIn
 }
-
 
 /// `list_commands` —— 🔴 **能力探测锚点，永不删除**（§14.6.3）。
 ///
@@ -1639,7 +1636,10 @@ pub async fn set_server_base_url(
         .filter(|u| !u.is_empty())
         .unwrap_or_else(crate::bootstrap::default_http_url);
 
-    if normalize_server_base_url(&current).map(|c| c == next).unwrap_or(false) {
+    if normalize_server_base_url(&current)
+        .map(|c| c == next)
+        .unwrap_or(false)
+    {
         return Ok(SetServerUrlResponse {
             server_base_url: next,
             requires_repair: false,
@@ -1693,7 +1693,6 @@ pub async fn set_server_base_url(
         ),
     })
 }
-
 
 /// 按配对档案里的服务端地址清理 WebView 会话 Cookie。
 ///
@@ -1768,9 +1767,7 @@ pub fn revoked_fault(exit_code: Option<i32>, terminal_code: Option<&str>) -> Ses
     }
     // ② 没有帧但有 EXIT_REVOKED 退出码：该码按 `hd_protocol::exit_code` 契约
     //    只由 `device.revoked` 产生，同样属于服务端解绑。
-    if exit_code.and_then(|c| u8::try_from(c).ok())
-        == Some(hd_protocol::exit_code::EXIT_REVOKED)
-    {
+    if exit_code.and_then(|c| u8::try_from(c).ok()) == Some(hd_protocol::exit_code::EXIT_REVOKED) {
         return SessionFault::ServerUnpaired;
     }
     SessionFault::Revoked
@@ -2259,7 +2256,9 @@ pub async fn start_pairing_real(
             (ok, Some(grant.user.label().to_string()))
         }
         None => {
-            tracing::info!("服务端未签发用户会话（旧版本或 historical 配对码），保持「配对后需登录」");
+            tracing::info!(
+                "服务端未签发用户会话（旧版本或 historical 配对码），保持「配对后需登录」"
+            );
             (false, None)
         }
     };
@@ -2394,9 +2393,15 @@ mod tests {
         // 🔴 2026-12：配对成功不再走本函数（配对只负责配对，成功后就停在基线页
         // 显示状态）。故原先的 `plan_web_ui_navigation(false, true)` 断言已删除 ——
         // 保留它会让「配对后自动跳转」这条已废弃的行为看起来仍是契约。
-        assert!(plan_web_ui_navigation(true, false), "自续成功（Replayed/Renewed）应导航");
+        assert!(
+            plan_web_ui_navigation(true, false),
+            "自续成功（Replayed/Renewed）应导航"
+        );
         assert!(plan_web_ui_navigation(true, true), "双真恒导航");
-        assert!(!plan_web_ui_navigation(false, false), "无自续且未登录不导航（登录墙/白屏保护）");
+        assert!(
+            !plan_web_ui_navigation(false, false),
+            "无自续且未登录不导航（登录墙/白屏保护）"
+        );
     }
 
     #[test]
@@ -2408,7 +2413,9 @@ mod tests {
         // 要防的恰恰是「有人把那段 navigate 调用又加回去」这种回归，所以直接
         // 断言该函数体的**代码行**里不存在对 navigate_to_web_ui 的调用。
         let src = include_str!("gui.rs");
-        let start = src.find("pub async fn pair_device").expect("找不到 pair_device 定义");
+        let start = src
+            .find("pub async fn pair_device")
+            .expect("找不到 pair_device 定义");
         // 从函数头截到下一个 `#[tauri::command]`（pair_device 之后的第一个命令）
         let rest = &src[start..];
         let end = rest
@@ -3085,7 +3092,9 @@ mod tests {
             "写进 Cookie 的必须是新换到的令牌"
         );
         assert_eq!(
-            st.user_token().expect("读会话").map(|t| t.expose().to_string()),
+            st.user_token()
+                .expect("读会话")
+                .map(|t| t.expose().to_string()),
             Some("hgt_brand_new".to_string()),
             "vault 里必须换成新会话"
         );
@@ -3116,7 +3125,10 @@ mod tests {
         assert_eq!(out, ReinjectOutcome::Cleared(SessionFault::OwnerUnknown));
         assert_eq!(sink.set_count(), 0, "续期失败时绝不能把旧令牌写进 Cookie");
         assert_eq!(sink.clear_count(), 1, "应清掉可能残留的 hg_sess");
-        assert!(st.user_token().expect("读会话").is_none(), "失效会话必须清空");
+        assert!(
+            st.user_token().expect("读会话").is_none(),
+            "失效会话必须清空"
+        );
         assert!(!st.signed_in(), "③ 之后 signed_in 应自然变 false");
         assert!(
             st.device_token().expect("读设备令牌").is_some(),
@@ -3415,9 +3427,16 @@ mod tests {
 
         let r = unpair_device_with(&st, &gw).await.expect("解绑应成功");
 
-        assert_eq!(gw.calls(), 1, "必须调用一次服务端解绑端点（原实现完全没调）");
+        assert_eq!(
+            gw.calls(),
+            1,
+            "必须调用一次服务端解绑端点（原实现完全没调）"
+        );
         assert!(r.server_unpaired, "服务端已确认时必须如实回报");
-        assert!(r.warning.is_none(), "成功时不得带 warning，否则前端白打黄字");
+        assert!(
+            r.warning.is_none(),
+            "成功时不得带 warning，否则前端白打黄字"
+        );
         assert!(!device_status(&st).paired, "本地凭据必须已清");
         assert_eq!(st.stats.state(), RunnerState::NeedsPairing);
     }
@@ -3452,7 +3471,9 @@ mod tests {
     async fn unpair_without_token_skips_server_call() {
         let st = state();
         let gw = StubUnpairGateway::ok();
-        let r = unpair_device_with(&st, &gw).await.expect("未配对解绑应成功");
+        let r = unpair_device_with(&st, &gw)
+            .await
+            .expect("未配对解绑应成功");
         assert_eq!(gw.calls(), 0, "没有令牌就无从鉴权，不该出网");
         assert!(!r.server_unpaired);
         assert!(r.warning.is_none(), "未配对不是异常，不该给 warning");
@@ -3613,7 +3634,10 @@ mod tests {
             .set(&DeviceToken::new("hgd_keep".into()))
             .expect("写设备令牌");
 
-        assert!(!handle_terminal_revoked(&st, Some(3), None), "可重试退出不收敛");
+        assert!(
+            !handle_terminal_revoked(&st, Some(3), None),
+            "可重试退出不收敛"
+        );
 
         assert!(device_status(&st).paired, "设备绑定不得被误清");
         assert!(st.signed_in(), "用户会话不得被误清");

@@ -155,13 +155,24 @@ export interface BondVisibility {
   /** 是否显示配对表单（服务端地址 / 配对码 / 设备名） */
   showPairingForm: boolean
   /**
-   * 是否显示「服务端连接」配置区（2026-11 新增）。
+   * 服务端地址输入框是否**可编辑**（2026-12 语义变更）。
    *
-   * 恒为真：服务端地址是**随时可查可改**的配置项，不限配对态。
-   * 改造前它只在配对时出现一次，配对成功后界面上彻底看不到「我连的是哪台」，
-   * 换 IP 只能靠「解除配对」——把一个配置项变成了破坏性操作。
+   * ## 为什么从「恒显示」改成「配对后锁定」
+   *
+   * 2026-11 的版本是 `showServerConfig: true` 恒真，理由是「地址随时可查可改，
+   * 否则换 IP 只能解除配对」。那解决了「看不到/改不了」，但也带来一个更糟的问题：
+   * 地址可以在**已配对状态下**被单独改掉，而设备令牌是原服务端签发的 —— 改完
+   * 就进入「配置是新的、令牌是旧的」的死局，还要弹一个「将切换服务端」的确认框
+   * 去解释这个后果。
+   *
+   * 现在改为：地址属于**配对参数**，只在配对时填写，配对成功后由壳写进配对档案
+   * （`bootstrap::on_paired` → `Profile.server_base_url`）并锁定；要换服务端必须
+   * 先「解除配对」（那本来就会清掉令牌，语义一致、无需额外解释后果）。
+   *
+   * 注意这是「不可编辑」而不是「不可见」：已配对时地址仍以只读形式展示，
+   * 用户要能自证「我连的是哪台」。
    */
-  showServerConfig: boolean
+  serverAddressEditable: boolean
   /** 是否显示解除配对区块 */
   showUnpair: boolean
 }
@@ -185,15 +196,17 @@ export interface BondVisibility {
 export function bondVisibility(state: BondState): BondVisibility {
   switch (state.kind) {
     case 'paired':
+      // 已配对：地址锁定（由配对档案决定），解除配对后才重新可填。
       return {
         showPairingForm: false,
-        showServerConfig: true,
+        serverAddressEditable: false,
         showUnpair: true,
       }
     case 'unpaired':
-      return { showPairingForm: true, showServerConfig: true, showUnpair: false }
+      return { showPairingForm: true, serverAddressEditable: true, showUnpair: false }
     case 'unknown':
-      return { showPairingForm: true, showServerConfig: true, showUnpair: false }
+      // 读不出状态时同样放开编辑：最可能的诉求就是重新配对，别让用户卡在灰框前。
+      return { showPairingForm: true, serverAddressEditable: true, showUnpair: false }
   }
 }
 

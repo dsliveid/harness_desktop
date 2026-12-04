@@ -400,6 +400,38 @@ impl Bootstrap {
                         };
                     }
                     if repair {
+                        // 令牌失效？还是仅仅「宿主编排参数不对」？**必须分档**。
+                        //
+                        // 🔴 2026-12 实测缺陷：`EXIT_NO_AUTH`（=2）的含义是「Runner 没能
+                        // 按启动协议谈成」—— 按 hd-protocol 的文档，它「几乎一定是宿主侧
+                        // 写错了令牌或地址」。但原实现只要 `repair == true` 就无条件清空
+                        // 档案 + 设备令牌，于是：
+                        //
+                        //   宿主漏带 --dev → Runner 拒明文 ws → exit 2
+                        //     → 清凭据 → 用户白配对一次，且不知道原因
+                        //     → 地址回落默认、界面变未绑定、会话丢失导致进主界面不自动登录
+                        //
+                        // 这**不是**令牌失效（服务端从未表态），清掉它只会让用户重来一遍。
+                        // 真正「令牌被吊销」的情况由 `EXIT_REVOKED` 编码，走的是上面的
+                        // `revoked` 分支，不受本改动影响。
+                        let exit_code = self.daemon.last_exit().and_then(|record| record.code);
+                        if should_keep_credentials(exit_code) {
+                            tracing::error!(
+                                code = ?exit_code,
+                                "执行引擎因启动协议不匹配而退出（EXIT_NO_AUTH）：\
+                                 已保留本机配对凭据，不清空。请重启客户端；\
+                                 若持续出现说明客户端与执行引擎的启动参数不一致（需要修复程序）"
+                            );
+                            let phase = crate::lifecycle::RunnerPhase::NeedsPairing;
+                            self.daemon.stats().set_state(phase);
+                            // repair 仍为 true（表示「引擎不可用、界面应提示」），
+                            // 但**凭据保留** —— 这是与吊销的关键区别。
+                            return GuardAction::Stop {
+                                phase,
+                                repair: true,
+                            };
+                        }
+
                         // 令牌已失效：清掉本地凭据，让用户重新配对。
                         // 顺序：先清档案再清令牌 —— 档案是明文，令牌在密钥链，
                         // 若中途失败，至少不会留下「有令牌但连错服务器」的状态。
@@ -622,6 +654,36 @@ pub fn needs_pairing(vault: &dyn TokenVault) -> bool {
     !matches!(vault.get(), Ok(Some(_)))
 }
 
+/// 守护循环在 `repair == true` 时，是否应当**保留**本地凭据（纯函数，可穷举单测）。
+///
+/// ## 为什么需要这个判据（2026-12 实测缺陷）
+///
+/// `repair == true` 只是「引擎起不来、界面该提示重配」的信号，它把两种**性质完全
+/// 不同**的原因混成了一个：
+///
+/// | 退出码 | 真实含义 | 正确处置 |
+/// |---|---|---|
+/// | `EXIT_REVOKED` | 服务端明确吊销了设备令牌 | 清令牌 + 清档案（现行为，正确） |
+/// | `EXIT_NO_AUTH` | **宿主和引擎的启动参数没谈成**（如漏带 `--dev` 而地址是明文 ws） | **保留**凭据，修好参数就能继续用 |
+///
+/// 改造前两者都被无条件清空。`EXIT_NO_AUTH` 这条路在局域网自托管部署下会**必然**
+/// 触发（明文 ws 被 Runner 闸门拒绝），于是用户每次配对都白做一遍，且表现为
+/// 「配对成功→立刻未绑定→地址回落默认→进主界面不自动登录」。
+///
+/// ## 为什么不能「宁清勿留」
+///
+/// 清掉凭据的代价是用户必须重新走一遍配对（拿新配对码、可能还要管理员介入）；
+/// 而保留凭据的代价仅仅是「引擎暂时不可用」。前者明显更重，且 `EXIT_NO_AUTH`
+/// 在语义上**从未**代表令牌失效 —— 服务端根本没被问到。
+///
+/// @param exit_code Runner 的退出码（`ExitRecord.code`，i32 口径）
+pub fn should_keep_credentials(exit_code: Option<i32>) -> bool {
+    matches!(
+        exit_code,
+        Some(code) if code == i32::from(hd_protocol::exit_code::EXIT_NO_AUTH)
+    )
+}
+
 /// 退避等待，但**逐段检查**用户是否要求停止。
 ///
 /// 返回 `true` 表示「等待期间被要求停止，调用方应放弃重启」。
@@ -716,6 +778,43 @@ mod tests {
         assert!(needs_pairing(&vault));
         vault.set(&DeviceToken::new("hgd_x".into())).unwrap();
         assert!(!needs_pairing(&vault));
+    }
+
+    #[test]
+    fn exit_no_auth_must_keep_credentials() {
+        // 🔴 2026-12 回归护栏：这一条钉死「配置类启动失败不得清凭据」。
+        //
+        // 缺陷现场：宿主漏带 --dev → Runner 拒明文 ws → exit 2 → 守护循环清空
+        // 档案与设备令牌 → 用户表现为「配对成功但立刻变未绑定、地址回落默认、
+        // 进主界面不自动登录」，且每次配对都白做。
+        let no_auth = i32::from(hd_protocol::exit_code::EXIT_NO_AUTH);
+        assert!(
+            should_keep_credentials(Some(no_auth)),
+            "EXIT_NO_AUTH 是宿主编排参数问题，不是令牌失效，必须保留凭据"
+        );
+    }
+
+    #[test]
+    fn revoked_exit_still_clears_credentials() {
+        // 反向护栏：真正的「令牌被吊销」必须继续清凭据，否则用户会卡在
+        // 「已配对但永远连不上」且无法自助恢复（那正是 EXIT_REVOKED 存在的意义）。
+        let revoked = i32::from(hd_protocol::exit_code::EXIT_REVOKED);
+        assert!(
+            !should_keep_credentials(Some(revoked)),
+            "EXIT_REVOKED 表示令牌确实失效，必须清凭据让用户重新配对"
+        );
+    }
+
+    #[test]
+    fn other_exit_codes_clear_credentials() {
+        // 未知退出码 / 无退出记录：按「需要重新配对」的保守方向处理（保持原行为），
+        // 只有 EXIT_NO_AUTH 这一个明确的「配置类」码获得豁免。
+        for code in [None, Some(0), Some(1), Some(3), Some(127)] {
+            assert!(
+                !should_keep_credentials(code),
+                "除 EXIT_NO_AUTH 外的退出码（{code:?}）不应保留凭据"
+            );
+        }
     }
 
     #[test]

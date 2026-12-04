@@ -1,4 +1,9 @@
-//! `fs.list` 端侧实现（设计文档 §16.4，C3–C6 逐条落地）。
+﻿//! `list_dir` 端侧实现（设计文档 §16.4，C3–C6 逐条落地）。
+//!
+//! 🔴 工具名是 `list_dir`（**不是**历史上的 `fs.list`）：服务端 Agent 派发的是
+//! `harness_go/internal/plugins/fs/manifest.json` 里声明的工具名，端侧必须逐字一致。
+//! 两侧名字一旦不同，用户在工作空间里调用该工具必然收到「未实现该工具」——
+//! 且**严禁**在端侧建别名表兼容旧名：约定是端侧对齐服务端，改名只改这一处常量。
 //!
 //! 只做**只读、只看目录**的列举：
 //! - 用 `read_dir` + `file_type`，**绝不读取任何文件内容**（`cat .env` 这类能力
@@ -172,7 +177,7 @@ pub async fn list_dirs(
     })
 }
 
-/// `fs.list` 的 Executor 实现。
+/// `list_dir` 的 Executor 实现。
 pub struct ListDirsExecutor {
     policy: Arc<Policy>,
     /// 真实宿主标识（`device:<id>`）；为 `None` 时用 [`DEFAULT_HOST`]
@@ -198,7 +203,8 @@ impl ListDirsExecutor {
 #[async_trait]
 impl Executor for ListDirsExecutor {
     fn tool_name(&self) -> &'static str {
-        "fs.list"
+        // 🔴 逐字对齐服务端 `manifest.json` 的工具名 `list_dir`（服务端真源）。
+        "list_dir"
     }
 
     fn limits(&self) -> Limits {
@@ -237,7 +243,7 @@ mod tests {
     use crate::executor::{ExecError, NoopSink};
 
     fn policy_of(root: &Path) -> Policy {
-        Policy::new(vec![root.to_path_buf()], vec!["fs.list".into()])
+        Policy::new(vec![root.to_path_buf()], vec!["list_dir".into()])
     }
 
     fn ctx() -> ExecCtx {
@@ -362,10 +368,10 @@ mod tests {
         tokio::fs::create_dir(root.join("only"))
             .await
             .expect("mkdir");
-        let policy = Arc::new(Policy::new(vec![root.clone()], vec!["fs.list".into()]));
+        let policy = Arc::new(Policy::new(vec![root.clone()], vec!["list_dir".into()]));
         let exec = ListDirsExecutor::new(Arc::clone(&policy), Some("device:abc".into()), 0);
 
-        assert_eq!(exec.tool_name(), "fs.list");
+        assert_eq!(exec.tool_name(), "list_dir");
         let out = exec
             .execute(
                 &ctx(),

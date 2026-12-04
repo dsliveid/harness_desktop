@@ -126,6 +126,16 @@ impl Router {
         names
     }
 
+    /// 该名字是否已注册。
+    ///
+    /// 存在的意义是让**注册入口**（`installer::executor::apply_registration`）能在写入前
+    /// 判断「会不会发生覆盖」。`insert_guarded` 的「后写覆盖 + warn」是既有行为，
+    /// 但它对调用方不可见 —— 靠日志提醒挡不住「已装制品静默替换内置工具」。
+    #[must_use]
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.tools.contains_key(name)
+    }
+
     /// 安全策略（上层拼工作区菜单/白名单根时要用）。
     pub fn policy(&self) -> &Arc<Policy> {
         &self.policy

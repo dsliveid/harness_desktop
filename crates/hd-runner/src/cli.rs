@@ -41,14 +41,14 @@
 
 use std::io::BufReader;
 
-use hd_protocol::payload::HelloPayload;
+use hd_protocol::payload::{HelloPayload, TaskDispatchPayload};
 
 use crate::capabilities;
 use crate::idempot::IdempotStore;
-use crate::ipc::{redact_token, IpcCommand, IpcReader};
+use crate::ipc::{redact_token, AuthConfig, IpcCommand, IpcReader};
 use crate::reconnect::ReconnectPolicy;
-use crate::router::Router;
-use crate::supervisor::{NoopObserver, Supervisor, WsConnector};
+use crate::router::{CollectingSink, Router, STATUS_SUCCESS};
+use crate::supervisor::{NoopObserver, Supervisor, SupervisorObserver, WsConnector};
 
 /// 未收到合法 `auth` 首行时的退出码。
 ///
@@ -86,7 +86,85 @@ where
 {
     let args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
 
-    // 日志走 stderr：stdout 可能被宿主当作协议通道，绝不能混入日志。
+    init_stderr_tracing();
+
+    // `--dev` 只放宽**地址校验**，不放宽令牌来源：它在编译期/启动期都不携带任何秘密。
+    let dev_mode = args.iter().any(|a| a == "--dev");
+
+    let rt = match build_runtime() {
+        Ok(rt) => rt,
+        Err(code) => return code,
+    };
+
+    rt.block_on(async move {
+        let mut reader = IpcReader::new(BufReader::new(std::io::stdin()));
+
+        // ① 首行必须是 auth。缺失/格式错 → EXIT_NO_AUTH（§17.2 E_NO_AUTH）。
+        //
+        // ⚠️ 这里**没有**超时：`read_auth` 是阻塞读，宿主不写就会一直等；若宿主已死
+        // 或未接管道，读到的是 EOF → 立即返回 MissingAuth。历史上本行注释写「缺失/超时」
+        // 但实现中并无 timeout 包装，已更正以免误导排障方向。
+        let auth = match reader.read_auth() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("hd-runner: 未收到合法 auth 首行（{e}），退出");
+                return EXIT_NO_AUTH;
+            }
+        };
+
+        run_async_body(
+            auth,
+            dev_mode,
+            ControlSource::Stdin(reader),
+            &mut NoopObserver,
+        )
+        .await
+    })
+}
+
+/// 控制信号来源。
+///
+/// `run_cli` 走 [`ControlSource::Stdin`]，与历史实现**逐字节等价**（首行 auth 之后
+/// 的任意控制行都经同一个读线程转发）。[`run_with_auth`] 由外部调用方提供授权配置，
+/// 进程 stdin 可能被别的用途占用（甚至是终端），因此显式声明「无控制源」：
+/// 通道的发送端由本函数持有，`recv()` 永久挂起，主循环只等 supervisor 自己终止。
+enum ControlSource {
+    /// 从进程 stdin 逐行读控制命令（`run_cli` / `hd-host --runner` 的既有路径）。
+    Stdin(IpcReader<BufReader<std::io::Stdin>>),
+    /// 无控制源（库调用方自己决定何时结束）。
+    None,
+}
+
+/// 以 Runner 模式运行（授权配置由调用方提供），返回进程退出码。
+///
+/// 与 [`run_cli`] 的唯一差别是**授权配置从哪来**：`run_cli` 从 stdin 首行读，
+/// 本函数由调用方直接传入。其余全部行为（地址闸门、Router 组装、能力申报、
+/// 幂等、重连、退出码映射）**共用同一份实现** —— 这正是把启动逻辑收在
+/// `hd-runner` 里、而不是每个 CLI 抄一份的理由。
+///
+/// ## 🔴 只能从主线程的同步上下文调用
+///
+/// 内部自建 tokio runtime。在已有 runtime 的 async 任务里调用会 panic。
+///
+/// ## 没有 stdin 控制源
+///
+/// 这是**刻意**的：库调用方的 stdin 可能被终端或父进程另作他用，抢来读会让
+/// 调用方拿不到自己的输入。需要优雅退出时由调用方 drop 自己的逻辑或由
+/// supervisor 按服务端指令（`device.revoked` 等）终止。
+pub fn run_with_auth(auth: AuthConfig, dev: bool, observer: &mut impl SupervisorObserver) -> u8 {
+    init_stderr_tracing();
+
+    let rt = match build_runtime() {
+        Ok(rt) => rt,
+        Err(code) => return code,
+    };
+    rt.block_on(run_async_body(auth, dev, ControlSource::None, observer))
+}
+
+/// 日志一律写 stderr：stdout 可能被宿主/CLI 消费方当作协议通道，绝不能混入日志。
+///
+/// `try_init` 失败只意味着「已经有人初始化过」，属正常路径，静默忽略。
+fn init_stderr_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -94,40 +172,29 @@ where
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+}
 
-    // `--dev` 只放宽**地址校验**，不放宽令牌来源：它在编译期/启动期都不携带任何秘密。
-    let dev_mode = args.iter().any(|a| a == "--dev");
-
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+/// 建 tokio runtime；失败时**已经把错误打到 stderr**，返回应使用的退出码。
+fn build_runtime() -> Result<tokio::runtime::Runtime, u8> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
+        .map_err(|e| {
             eprintln!("hd-runner: 创建 tokio runtime 失败（{e}），退出");
-            return hd_protocol::exit_code::EXIT_GENERIC_FAILURE;
-        }
-    };
-    rt.block_on(run_async(dev_mode))
+            hd_protocol::exit_code::EXIT_GENERIC_FAILURE
+        })
 }
 
 /// 真正的异步主体（原 `#[tokio::main] fn main` 的内容）。
-async fn run_async(dev_mode: bool) -> u8 {
-    let mut reader = IpcReader::new(BufReader::new(std::io::stdin()));
-
-    // ① 首行必须是 auth。缺失/格式错 → EXIT_NO_AUTH（§17.2 E_NO_AUTH）。
-    //
-    // ⚠️ 这里**没有**超时：`read_auth` 是阻塞读，宿主不写就会一直等；若宿主已死
-    // 或未接管道，读到的是 EOF → 立即返回 MissingAuth。历史上本行注释写「缺失/超时」
-    // 但实现中并无 timeout 包装，已更正以免误导排障方向。
-    let auth = match reader.read_auth() {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("hd-runner: 未收到合法 auth 首行（{e}），退出");
-            return EXIT_NO_AUTH;
-        }
-    };
-
+///
+/// `auth` 由调用方提供（`run_cli` 从 stdin 解析，`run_with_auth` 直接传入），
+/// 因此本函数里**不再**有任何 stdin 授权读取代码。
+async fn run_async_body(
+    auth: AuthConfig,
+    dev_mode: bool,
+    control: ControlSource,
+    observer: &mut impl SupervisorObserver,
+) -> u8 {
     // 打码记录：AuthConfig 的 Debug 已手写打码，这里再显式过一次 redact_token，
     // 让「日志里不出现明文令牌」这件事在本文件里也是肉眼可查的。
     tracing::info!(
@@ -135,7 +202,7 @@ async fn run_async(dev_mode: bool) -> u8 {
         token = %redact_token(&auth.token),
         protocol_version = auth.protocol_version,
         dev_mode,
-        "已从 stdin 取得启动配置"
+        "已取得启动配置"
     );
 
     // ② 地址安全闸门：生产强制 wss，只有 --dev 才允许明文 ws。
@@ -150,46 +217,62 @@ async fn run_async(dev_mode: bool) -> u8 {
     //    占 runtime 的 blocking 池：那池子默认 512 个许可，被一个永不返回的
     //    stdin 读长期占用虽不致命，但语义上「一直阻塞」就该用专属线程）。
     let (sig_tx, mut sig_rx) = tokio::sync::mpsc::unbounded_channel::<ControlSignal>();
-    std::thread::Builder::new()
-        .name("hd-runner-stdin".into())
-        .spawn(move || loop {
-            match reader.next_command() {
-                Ok(Some(IpcCommand::Shutdown)) => {
-                    let _ = sig_tx.send(ControlSignal::Shutdown);
-                    return;
-                }
-                Ok(Some(IpcCommand::ReloadPolicy {
-                    roots,
-                    exec_allowlist,
-                })) => {
-                    if sig_tx
-                        .send(ControlSignal::ReloadPolicy {
+
+    // 🔴 主线程必须**自己留一个发送端**，否则 `run_with_auth`（`ControlSource::None`）会
+    //    因「所有发送端已 drop → `recv()` 立刻返回 `None`」而把 `None` 误读成
+    //    「宿主已亡 → 退出」，supervisor 刚起步就自杀。
+    //
+    // 对 `run_cli` 路径无行为变化：控制线程仍是靠 `send` 主动投递信号，
+    // 多一个存活发送端只是让「通道关闭」这个分支永远不会先于显式信号发生。
+    let _sig_tx_keep_alive = sig_tx.clone();
+
+    match control {
+        ControlSource::Stdin(mut reader) => {
+            std::thread::Builder::new()
+                .name("hd-runner-stdin".into())
+                .spawn(move || loop {
+                    match reader.next_command() {
+                        Ok(Some(IpcCommand::Shutdown)) => {
+                            let _ = sig_tx.send(ControlSignal::Shutdown);
+                            return;
+                        }
+                        Ok(Some(IpcCommand::ReloadPolicy {
                             roots,
                             exec_allowlist,
-                        })
-                        .is_err()
-                    {
-                        return; // 主循环已退出
+                        })) => {
+                            if sig_tx
+                                .send(ControlSignal::ReloadPolicy {
+                                    roots,
+                                    exec_allowlist,
+                                })
+                                .is_err()
+                            {
+                                return; // 主循环已退出
+                            }
+                        }
+                        // auth 已在前面消费；Unknown 是宿主版本更新的正常情况
+                        Ok(Some(IpcCommand::Auth(_))) | Ok(Some(IpcCommand::Unknown)) => {}
+                        // EOF：宿主已亡 → 立刻通知主循环退出（防孤儿进程）
+                        Ok(None) => {
+                            tracing::info!("stdin 已 EOF（宿主退出），Runner 随之退出");
+                            let _ = sig_tx.send(ControlSignal::Shutdown);
+                            return;
+                        }
+                        // 可忽略的错误继续读；其余（脏协议）也继续 —— 一条坏行不该让
+                        // 一个已经连上服务端的 Runner 自杀。
+                        Err(e) => {
+                            if !e.is_ignorable() {
+                                tracing::warn!(error = %e, "忽略无法解析的控制行");
+                            }
+                        }
                     }
-                }
-                // auth 已在前面消费；Unknown 是宿主版本更新的正常情况
-                Ok(Some(IpcCommand::Auth(_))) | Ok(Some(IpcCommand::Unknown)) => {}
-                // EOF：宿主已亡 → 立刻通知主循环退出（防孤儿进程）
-                Ok(None) => {
-                    tracing::info!("stdin 已 EOF（宿主退出），Runner 随之退出");
-                    let _ = sig_tx.send(ControlSignal::Shutdown);
-                    return;
-                }
-                // 可忽略的错误继续读；其余（脏协议）也继续 —— 一条坏行不该让
-                // 一个已经连上服务端的 Runner 自杀。
-                Err(e) => {
-                    if !e.is_ignorable() {
-                        tracing::warn!(error = %e, "忽略无法解析的控制行");
-                    }
-                }
-            }
-        })
-        .ok();
+                })
+                .ok();
+        }
+        ControlSource::None => {
+            tracing::debug!("无 stdin 控制源：Runner 只按 supervisor 终止原因退出");
+        }
+    }
 
     // ④ 组装 Router 并注册内置工具。
     //
@@ -199,29 +282,32 @@ async fn run_async(dev_mode: bool) -> u8 {
     //
     // 🔴 注册必须走 `Router::register`（内部包一层 `Guarded`），绝不直接插裸 executor：
     // 路径白名单、工具白名单、超时、结果脱敏都由 `Guarded` 统一兜住。
-    let build_router = |roots: Vec<std::path::PathBuf>| {
-        let policy = std::sync::Arc::new(hd_core::Policy::new(roots, Vec::new()));
-        let mut router = Router::new(
-            std::sync::Arc::clone(&policy),
-            std::sync::Arc::new(hd_core::NullAuditSink),
-            std::sync::Arc::new(IdempotStore::with_defaults()),
-        );
-        router.register(hd_core::ListDirsExecutor::new(
-            std::sync::Arc::clone(&policy),
-            None,
-            500, // 对齐服务端 fs_handler.go 的 fsMaxDirs
-        ));
-        router
-    };
-
+    //
+    // 用模块级函数 [`build_tool_router`] 而不是本函数的闭包：`hd-cli --once` 的
+    // 本地派发必须**注册完全相同的工具集**，闭包做不到跨模块复用，抄一份则工具
+    // 上限/白名单会立刻漂移。
     // 初始白名单根：整机盘符（与服务端口径同源），后续由宿主经 `reload_policy` 精确下发。
     let initial_roots = initial_roots();
-    let router = std::sync::Arc::new(build_router(initial_roots));
+    // 🔴 已装工具也必须在启动时就注册进来：否则「安装后重启 Runner 工具就消失」。
+    //    能力目录不可用时只告警，内置 `fs.list` 照常可用。
+    let cap_dir = crate::installer::default_cap_dir();
+    let (router, installed_count) =
+        crate::installer::build_router_with_installed_tools(initial_roots, &cap_dir);
+    tracing::info!(
+        cap_dir = %cap_dir.display(),
+        installed_tools = installed_count,
+        "已装载本地已装工具"
+    );
+    let router = std::sync::Arc::new(router);
 
     // 🔴 能力申报必须与 Router 同源：hello 的 capabilities / capabilities_hash 全部由
     //    `capabilities::snapshot(&router)` 派生，禁止手写能力清单。
     //    此前这里根本没有 hello（`WsConnector::new` 不带首帧），服务端因此永远收不到
     //    能力清单，判断不了该设备是否具备 `fs.list`（目录列举）能力。
+    //
+    //    清单内容 = **协议能力**（`workspace.list`）+ **已装工具**（`plugin:tool:<name>`）。
+    //    后者让服务端建立安装投影；解绑重配对换 device_id 后，服务端只能靠这份全量清单
+    //    重建投影 —— 故这里永远是全量，绝不增量。
     let (caps, caps_hash) = capabilities::snapshot(&router);
     tracing::info!(
         capabilities = caps.len(),
@@ -245,7 +331,6 @@ async fn run_async(dev_mode: bool) -> u8 {
     .with_router(std::sync::Arc::clone(&router));
     // 令牌用完即弃：`WsConnector` 内部需要它建连接，故这里无法清零；
     // 但 `auth` 这个局部变量后续不再被引用，作用域结束即释放。
-    let mut observer = NoopObserver;
 
     // ⑤ 主循环：supervisor 长驻。
     //
@@ -255,7 +340,7 @@ async fn run_async(dev_mode: bool) -> u8 {
     // 终止这三种情况才允许离开循环。
     loop {
         tokio::select! {
-            reason = sup.run(&mut observer) => {
+            reason = sup.run(&mut *observer) => {
                 // 🔴 必须按原因返回不同退出码：宿主靠它决定「重启 / 不重启 / 清令牌重配对」。
                 // 若统一 return 0，令牌被服务端吊销时宿主无法与「用户主动退出」区分，
                 // 轻则永不恢复，重则变成每秒一次的重启风暴。
@@ -281,13 +366,173 @@ async fn run_async(dev_mode: bool) -> u8 {
                             exec_allowlist = ?exec_allowlist,
                             "reload_policy：重建 Router 并继续运行"
                         );
-                        sup = sup.with_router(std::sync::Arc::new(build_router(paths)));
+                        // 🔴 重建时同样要带上已装工具：否则用户改一次设置，已装工具就全部消失
+                        //    （`tool_names()` 直接由这次构建决定，`hello` 的清单也随之缩水）。
+                        let (rebuilt, installed_count) =
+                            crate::installer::build_router_with_installed_tools(paths, &cap_dir);
+                        tracing::info!(
+                            installed_tools = installed_count,
+                            "reload_policy：已重建 Router 并重新装载已装工具"
+                        );
+                        sup = sup.with_router(std::sync::Arc::new(rebuilt));
                         // 不 return：继续下一轮，连接与心跳不受影响。
                     }
                 }
             }
         }
     }
+}
+
+/// 组装工具表（**唯一**一处注册内置工具的地方）。
+///
+/// ## 为什么抽成公开函数而不是 `run_async_body` 里的闭包
+///
+/// `hd-cli --once <tool>` 要在**不连服务端**的前提下本地跑一次工具（见
+/// [`dispatch_once`]）。它必须注册与长驻模式**完全相同**的工具集 —— 允许的
+/// 工具名、单次 `fs.list` 的目录上限（500，对齐 `internal/api/fs_handler.go`
+/// 的 fsMaxDirs）、路径白名单判定，任何一处抄成第二份都会立刻漂移，
+/// 表现为「联调通过、CLI 说工具不存在」。
+///
+/// `roots` 是工作区白名单根（空 = 拒绝一切，见 [`hd_core::Policy`] 的 fail-closed）。
+#[must_use]
+pub fn build_tool_router(roots: Vec<std::path::PathBuf>) -> Router {
+    let policy = std::sync::Arc::new(hd_core::Policy::new(roots, Vec::new()));
+    let mut router = Router::new(
+        std::sync::Arc::clone(&policy),
+        std::sync::Arc::new(hd_core::NullAuditSink),
+        std::sync::Arc::new(IdempotStore::with_defaults()),
+    );
+    // 🔴 只能走 `register`（内部包 `Guarded`）：白名单/超时/脱敏都由它兜住。
+    //
+    // 逐个注册、逐个写注释：顺序无关（Router 用 HashMap 存，`tool_names()` 已排序），
+    // 但**必须**都是 `register` 而不是任何「批量注册」——后者一旦存在，新 executor
+    // 就可能绕开 Guarded 直接入库（见 `Router::insert_guarded` 的私有性说明）。
+    router.register(hd_core::ListDirsExecutor::new(
+        std::sync::Arc::clone(&policy),
+        None,
+        500, // 对齐服务端 fs_handler.go 的 fsMaxDirs
+    ));
+    // 读取面（A2/A3）：read_file 是本 crate 唯一会把文件内容回传给模型的工具，
+    // 五条安全措施全部收在 hd_core::executor::fs_util 的单一口径里。
+    router.register(hd_core::ReadFileExecutor::new(
+        std::sync::Arc::clone(&policy),
+        hd_core::DEFAULT_READ_LIMIT, // 对齐服务端 defaultReadLimit = 1200
+    ));
+    router.register(hd_core::GlobExecutor::new(
+        std::sync::Arc::clone(&policy),
+        hd_core::DEFAULT_GLOB_LIMIT, // 对齐服务端 defaultGlobLimit = 200
+    ));
+    router.register(hd_core::GrepExecutor::new(
+        std::sync::Arc::clone(&policy),
+        hd_core::DEFAULT_GREP_HITS, // 对齐服务端 defaultGrepHits = 100
+    ));
+    router.register(hd_core::FileOutlineExecutor::new(std::sync::Arc::clone(
+        &policy,
+    )));
+    router
+}
+
+/// 工具单次本地执行的结果（给 CLI 的 stdout / 退出码用）。
+#[derive(Debug, Clone)]
+pub struct LocalDispatchOutcome {
+    /// 工具是否成功（对应 `TaskResultPayload.status == "success"`）。
+    pub ok: bool,
+    /// 原始终态载荷（JSON 可序列化，CLI 直接打成一行）。
+    pub result: hd_protocol::payload::TaskResultPayload,
+}
+
+impl LocalDispatchOutcome {
+    /// 映射到进程退出码：成功 [`hd_protocol::exit_code::EXIT_OK`]，
+    /// 否则 [`hd_protocol::exit_code::EXIT_GENERIC_FAILURE`]。
+    ///
+    /// 刻意不细化成更多退出码：工具级失败（路径不在白名单、工具名不存在、参数非法）
+    /// 对脚本而言都是「这次调用没有拿到结果」，用可读的 stdout JSONL 区分即可，
+    /// 让退出码保持与 `exit_code` 契约一一对应。
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self.ok {
+            hd_protocol::exit_code::EXIT_OK
+        } else {
+            hd_protocol::exit_code::EXIT_GENERIC_FAILURE
+        }
+    }
+}
+
+/// 本地执行一次工具（**不连服务端**，走与长驻模式同一个 [`Router`]）。
+///
+/// ## `--once` 为什么只能是「本地派发」而不是「等服务端派发」
+///
+/// `task.dispatch` 帧由**服务端发**。CLI 连上 WS 后能做的只有等 welcome 与等派发，
+/// 没有任何一条客户端协议可以让它「主动请求服务端派一个任务过来」。若 `--once`
+/// 实现成「连上后打印 welcome 即退出」，它验证的仅是握手，跑不到任何工具实现 ——
+/// 对 Agent 联调几乎没有价值。因此这里选**本地派发**：用与服务端派发完全相同的
+/// `Router::dispatch` 路径执行（`Guarded` 闸门、幂等、超时、脱敏一律生效），
+/// 只是触发方是本地。这样 Agent 能在毫秒级拿到结构化的工具结果，且**不需要
+/// 服务端在线**。
+///
+/// ## 参数说明
+///
+/// - `tool`: 工具名（如 `fs.list`）；
+/// - `args`: 工具参数 JSON（`None` → 传 JSON `null`，与线上帧语义一致）；
+/// - `timeout`: 单次执行的截止预算；`None` 用 [`DEFAULT_LOCAL_TIMEOUT`]。
+///
+/// ## 🔴 只能从主线程同步上下文调用（内部自建 tokio runtime）。
+#[must_use]
+pub fn dispatch_once(
+    tool: &str,
+    args: Option<serde_json::Value>,
+    timeout: Option<std::time::Duration>,
+) -> LocalDispatchOutcome {
+    let rt = match build_runtime() {
+        Ok(rt) => rt,
+        Err(_) => {
+            // `build_runtime` 已把原因打到 stderr；这里回一个失败的终态载荷，
+            // 让调用方走统一出口（不额外发明退出码）。
+            return LocalDispatchOutcome {
+                ok: false,
+                result: hd_protocol::payload::TaskResultPayload {
+                    status: "failed".to_string(),
+                    error: "无法创建 tokio runtime".to_string(),
+                    ..Default::default()
+                },
+            };
+        }
+    };
+
+    rt.block_on(async move {
+        let router = build_tool_router(initial_roots());
+        let budget = timeout.unwrap_or(DEFAULT_LOCAL_TIMEOUT);
+        let deadline_ms = (chrono_like_now_ms()).saturating_add(budget.as_millis() as i64);
+        let task_id = format!("cli-{}", deadline_ms);
+
+        let payload = TaskDispatchPayload {
+            run_id: "cli".to_string(),
+            tool_event_id: task_id,
+            tool_name: tool.to_string(),
+            args,
+            deadline: deadline_ms,
+            attempt: 1,
+        };
+
+        let sink = CollectingSink::default();
+        let result = router.dispatch(&payload, &sink).await;
+        let ok = result.status == STATUS_SUCCESS;
+        LocalDispatchOutcome { ok, result }
+    })
+}
+
+/// 本地单次派发的默认超时预算。
+///
+/// 与服务端 `TaskTTL` 的时间量级保持一致（秒级）：本地执行没有网络往返，
+/// 真正耗时的只有大目录枚举，30 秒足够且不会让脚本卡太久。
+pub const DEFAULT_LOCAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 当前墙钟毫秒时间戳（仅用于本地派发的 deadline 计算，不参与任何安全判定）。
+fn chrono_like_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// 初始白名单根：**整机文件系统根**（Windows 各逻辑盘符 / POSIX `/`）。
@@ -378,5 +623,91 @@ mod tests {
         // 宿主据此区分「启动协议没谈成」与「业务失败」，不能退化成 1
         assert_ne!(EXIT_NO_AUTH, 1);
         assert_ne!(EXIT_NO_AUTH, 0);
+    }
+
+    /// 🔴 契约断言：端侧注册的工具名必须与**服务端**工具名严格一致。
+    ///
+    /// 列表硬编码自服务端真源 `harness_go/internal/plugins/fs/manifest.json`
+    /// 的 `tools[].name`（另有 `internal/plugins/fs/executor_contract_test.go` 钉死）。
+    /// 任一端口改名而另一端不改，就会表现为「Agent 调用必然未实现该工具」——
+    /// 这正是本任务 A1 要修的事故形态，故用一条测试把它永久钉住。
+    ///
+    /// 端侧只实现**只读**子集（写类 write_file / edit_file 另属后续任务），
+    /// 因此这里断言「端侧集合 ⊆ 服务端集合」，且服务端只读子集全部已就绪。
+    #[test]
+    fn registered_tool_names_match_server_contract() {
+        // 服务端 `internal/plugins/fs/manifest.json` 的全部工具名（真源快照）
+        const SERVER_FS_TOOLS: [&str; 7] = [
+            "read_file",
+            "list_dir",
+            "write_file",
+            "edit_file",
+            "glob",
+            "grep",
+            "file_outline",
+        ];
+        // 服务端只读子集：端侧必须**全部**具备，否则用户在桌面端空间里调只读工具会失败
+        const SERVER_READONLY_TOOLS: [&str; 5] =
+            ["read_file", "list_dir", "glob", "grep", "file_outline"];
+
+        let router = build_tool_router(Vec::new());
+        let names = router.tool_names();
+
+        for name in names.iter() {
+            assert!(
+                SERVER_FS_TOOLS.contains(name),
+                "端侧注册了服务端不存在/不同名的工具：{name}（端侧集合 {names:?}）"
+            );
+        }
+        for want in SERVER_READONLY_TOOLS {
+            assert!(
+                names.contains(&want),
+                "服务端只读工具 {want} 在端侧未注册（实际 {names:?}）"
+            );
+        }
+        // 历史错误名不得残留（改名必须是替换，不是并存别名）
+        assert!(!names.contains(&"fs.list"), "旧名 fs.list 不得作为别名存在");
+        assert!(!names.contains(&"fs.read"), "旧名 fs.read 不得作为别名存在");
+    }
+
+    /// 注册走的必须是 `Router::register`（内部包 `Guarded`）而不是裸入库。
+    ///
+    /// 可观测证据：`Guarded` 的工具闸按 `Policy` 的 exec 白名单裁决，
+    /// 白名单只放行 `list_dir` 时，同名注册的 `grep` 仍然拒绝执行。
+    #[tokio::test]
+    async fn register_wraps_executor_in_guarded_tool_gate() {
+        let policy = std::sync::Arc::new(hd_core::Policy::new(
+            Vec::new(),
+            vec!["list_dir".to_string()],
+        ));
+        let mut router = Router::new(
+            std::sync::Arc::clone(&policy),
+            std::sync::Arc::new(hd_core::NullAuditSink),
+            std::sync::Arc::new(IdempotStore::with_defaults()),
+        );
+        router.register(hd_core::GrepExecutor::new(
+            std::sync::Arc::clone(&policy),
+            0,
+        ));
+        // 注册名来自 executor 自己声明 → 与服务端工具名同源
+        assert_eq!(router.tool_names(), vec!["grep"]);
+
+        let payload = hd_protocol::payload::TaskDispatchPayload {
+            run_id: "run-gate".to_string(),
+            tool_event_id: "evt-gate".to_string(),
+            tool_name: "grep".to_string(),
+            args: Some(serde_json::json!({ "pattern": "x" })),
+            // 30 秒预算，确保失败原因不是超时
+            deadline: (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0))
+                + 30_000,
+            attempt: 0,
+        };
+        let out = router.dispatch(&payload, &hd_core::NoopSink).await;
+        // 未在 exec 白名单 → 必须被 Guarded 的工具闸拒绝（not_allowed）
+        assert_eq!(out.status, "failed", "{out:?}");
+        assert!(out.error.contains("not_allowed"), "{out:?}");
     }
 }

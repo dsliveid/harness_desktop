@@ -250,19 +250,33 @@ test('🔴 presentBond 不再有 canSignOut 字段（登出已随账号登录一
   assert.equal(v.canUnpair, true)
 })
 
-test('🔴 bondVisibility：showServerConfig 恒为真（配置随时可查可改）', async () => {
+test('🔴 bondVisibility：serverAddressEditable 在已配对时为 false（地址锁定）', async () => {
   const { bondVisibility } = await load()
 
-  // 三种状态都必须能看/改服务端地址 —— 改造前它只在配对时出现一次，
-  // 配对成功后用户再也无法自证「我连的是哪台」，换 IP 只能解除配对。
+  // 2026-12 语义翻转：地址从「恒可改」改为「随配对锁定」。
+  //
+  // 为什么翻：允许在已配对状态下单独改地址，会产生「配置是新的、设备令牌是旧的」
+  // 死局（令牌由原服务端签发），还不得不用一个「将切换服务端」的弹窗去解释后果。
+  // 现在地址属于配对参数，换服务端必须先解除配对（那本来就会清令牌，语义一致）。
   for (const state of [
     { kind: 'paired', deviceId: 'd', online: true, signedIn: true, userLabel: null },
     { kind: 'paired', deviceId: 'd', online: false, signedIn: false, userLabel: null },
-    { kind: 'unpaired' },
-    { kind: 'unknown', reason: 'x' },
   ]) {
-    assert.equal(bondVisibility(state).showServerConfig, true)
+    assert.equal(
+      bondVisibility(state).serverAddressEditable,
+      false,
+      '已配对时地址必须锁定',
+    )
   }
+
+  // 未配对 / 读不出状态 → 必须放开编辑：此时用户的诉求正是「填地址去配对」，
+  // 锁着会让他在灰框前无路可走。
+  assert.equal(bondVisibility({ kind: 'unpaired' }).serverAddressEditable, true)
+  assert.equal(
+    bondVisibility({ kind: 'unknown', reason: 'x' }).serverAddressEditable,
+    true,
+    '读不出状态时同样放开编辑（最可能的诉求是重新配对）',
+  )
 })
 
 test('bondVisibility：配对表单与解绑互斥这条不变', async () => {
@@ -278,10 +292,13 @@ test('bondVisibility：配对表单与解绑互斥这条不变', async () => {
   // 已配对时：无配对表单、有解绑
   assert.equal(paired.showPairingForm, false)
   assert.equal(paired.showUnpair, true)
+  // 且地址锁定 —— 与「无配对表单」是同一条判断的两面
+  assert.equal(paired.serverAddressEditable, false)
 
   const unpaired = bondVisibility({ kind: 'unpaired' })
   assert.equal(unpaired.showPairingForm, true)
   assert.equal(unpaired.showUnpair, false)
+  assert.equal(unpaired.serverAddressEditable, true)
 })
 
 /* ===== 会话失效（session_invalid）：设备令牌自续失败的呈现 ===== */

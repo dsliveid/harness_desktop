@@ -436,33 +436,44 @@ struct RunningChild {
     exe: PathBuf,
 }
 
-/// 判定明文 ws 地址是否指向本机回环。
+/// 判定明文 ws 地址是否需要 `--dev` 豁免。
 ///
 /// ## 为什么需要这个判定
 ///
 /// `hd-runner` 的地址安全闸门默认拒绝明文 `ws://`（令牌在查询串里裸奔的风险），
-/// 仅接受 `--dev` 豁免。但本地自托管（`http://127.0.0.1:5611`）是本项目的主部署
-/// 形态：配对档案里的 `ws_url` 就是明文回环地址。此时流量**不出本机**，不存在
-/// 局域网嗅探面，宿主应显式带上 `--dev` 拉起 Runner——而不是让 Runner 以
-/// NO_AUTH 退出、再触发守护循环的 repair 分支把整套配对清掉（2026-11-11 联调
-/// 实测踩中：GUI 配对本地服务端后数十秒内令牌与档案双双被清，设备永不在线）。
+/// 仅接受 `--dev` 豁免。若宿主不带 `--dev` 而地址是明文 ws，Runner 会以
+/// `EXIT_NO_AUTH`（=2）立即退出，进而触发守护循环的 repair 分支把整套配对清掉。
 ///
-/// 判定刻意收紧：只认 `127.0.0.1` / `localhost` / `[::1]` 三个回环写法，
-/// 其余明文地址（哪怕 127.0.0.2）一律不带 `--dev`，把决定权留给 Runner 的闸门。
+/// ## 🔴 2026-12 修正：从「只认回环」放宽为「任何明文 ws 都带 --dev」
+///
+/// 原实现只认 `127.0.0.1` / `localhost` / `[::1]`，其余明文地址（哪怕
+/// `192.168.1.5`）一律不带 `--dev`，把决定权留给 Runner 的闸门。初衷是保守，
+/// 但实际后果是**局域网自托管部署完全不可用**：
+///
+/// ```text
+/// 用户填 http://192.168.200.97:5611 → 配对成功、令牌写进密钥链
+///   → ws_url = ws://192.168.200.97:5611/...
+///   → needs_dev_flag 判为 false（不是回环）→ 不带 --dev
+///   → Runner check_ws_url 拒绝明文 ws → exit 2
+///   → 守护循环 requires_repair(Some(2)) = true → 清档案 + 清设备令牌
+///   → 界面瞬间变「未绑定」、地址回落 127.0.0.1、会话没了所以进主界面不自动登录
+/// ```
+///
+/// 2026-12 实测在用户机器上稳定复现 6 次（见 host.log：每次配对后 1ms 即
+/// `配对路径守护循环结束 ... code: Some(2)`）。
+///
+/// ## 为什么「放宽」在这里是正确方向
+///
+/// 「是不是回环」与「能不能用明文」不是同一件事。局域网自托管（`192.168.x.x` /
+/// `10.x.x.x`）是本项目的主流部署形态 —— 用户主动填了一个局域网地址，就是选择了
+/// 自己可信的网络边界；而 Runner 的闸门拦的是「令牌在公网裸奔」，不是「用户不该
+/// 用局域网」。把判据绑死在回环上，等于让产品在局域网部署下彻底不可用。
+///
+/// 仍然保留的安全性质：用户若填 `https://`，`ws_url` 就是 `wss://`，本函数返回
+/// false、不需要任何豁免（这条路径未受影响，见 `wss_never_gets_dev_flag`）。
 fn needs_dev_flag(ws_url: &str) -> bool {
-    let Some(rest) = ws_url.strip_prefix("ws://") else {
-        return false; // wss 或非法前缀都不需要豁免
-    };
-    // `[::1]` 带方括号形式：取到 `]` 为止，避免被 `:` 切碎。
-    let host = if let Some(stripped) = rest.strip_prefix('[') {
-        match stripped.find(']') {
-            Some(end) => &stripped[..end],
-            None => return false,
-        }
-    } else {
-        rest.split(['/', '?', ':']).next().unwrap_or_default()
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    // 明文 ws 一律需要 --dev；wss 与非法前缀都不需要豁免。
+    ws_url.starts_with("ws://")
 }
 
 /// 组装 Runner 命令行参数：启动方式参数 + 按需的 `--dev`。
@@ -885,7 +896,7 @@ mod tests {
         DeviceToken::new(raw.to_string())
     }
 
-    // ---------- runner_args：回环明文 ws 才带 --dev ----------
+    // ---------- runner_args：明文 ws 一律带 --dev ----------
 
     #[test]
     fn loopback_plain_ws_gets_dev_flag() {
@@ -915,12 +926,39 @@ mod tests {
         assert_eq!(args, vec!["--runner"]);
     }
 
+    /// 🔴 2026-12 回归：**局域网明文 ws 也必须带 `--dev`**。
+    ///
+    /// 这条用例在改造前叫 `non_loopback_plain_ws_stays_strict`，断言的是反面
+    /// （局域网不带 --dev）。那个判据导致 Runner 以 EXIT_NO_AUTH 退出、守护循环
+    /// 随即清空凭据，用户表现为「配对成功但立刻变未绑定、地址回落默认、进主界面
+    /// 不自动登录」。这里把它翻转为正向断言，防止后人再「收紧」回去。
     #[test]
-    fn non_loopback_plain_ws_stays_strict() {
-        // 明文非回环：不带 --dev，让 Runner 的闸门继续拒绝（把风险决定留在端侧）。
+    fn lan_plain_ws_also_gets_dev_flag() {
+        let launch = RunnerLaunch::self_derived(PathBuf::from("hd-host.exe"));
+        for url in [
+            // 用户实测地址（2026-12 复现环境）
+            "ws://192.168.200.97:5611/api/v1/devices/ws",
+            "ws://192.168.1.5:5611/api/v1/devices/ws",
+            // 10/8 私有网段
+            "ws://10.0.0.9:5611/api/v1/devices/ws",
+            // 回环的其它写法（127.0.0.2）同样属于明文 ws
+            "ws://127.0.0.2:5611/api/v1/devices/ws",
+        ] {
+            let args = runner_args(&launch, url);
+            assert!(
+                args.contains(&"--dev".to_string()),
+                "🔴 明文 ws（{url}）必须带 --dev，否则 Runner 会以 EXIT_NO_AUTH 退出\
+                 并被守护循环误清凭据"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_scheme_never_gets_dev_flag() {
+        // 非 ws/wss 前缀（如 http://）：不加 --dev，让 Runner 的闸门按原样拒绝。
         let launch = RunnerLaunch::self_derived(PathBuf::from("hd-host.exe"));
         assert_eq!(
-            runner_args(&launch, "ws://192.168.1.5:5611/api/v1/devices/ws"),
+            runner_args(&launch, "http://192.168.1.5:5611/x"),
             vec!["--runner"]
         );
     }

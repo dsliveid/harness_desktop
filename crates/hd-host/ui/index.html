@@ -3,12 +3,39 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>harness 桌面端 · 内置基线</title>
+    <title>harness 桌面端</title>
     <!--
       为什么把骨架写成静态 HTML 而不是全靠 JS 生成：
       基线是「壳里的最后一道兜底界面」。若脚本自身加载失败/抛错，静态骨架仍能让用户
-      看到标题、说明与按钮（虽不可用），而不是一片白屏 —— 这是 §14.5 的硬要求。
-      main.ts 只负责「增强」：探测服务端、探测能力、按结果置灰与写状态文案。
+      看到标题、说明与状态占位（虽不可用），而不是一片白屏 —— 这是 §14.5 的硬要求。
+      main.ts 只负责「增强」：探测服务端、探测能力、按结果写状态文案与置灰。
+
+      ## 版式约定（2026-12 第二轮调整）
+
+      整页自上而下三层：
+        ① 运行状态（服务端 / 执行引擎 / 本机能力，三行合为一组）；
+        ② 设备配对（**服务端地址是第一项** + 配对码 + 设备名 → 立即配对）；
+        ③ 操作（绑定状态回显 / 进入主界面 / 解除配对）。
+
+      ## 三处流程决策（对应本轮用户反馈）
+
+      1. **服务端地址是配对的第一项，不再有独立的「服务端连接」面板。**
+         地址是配对参数，不是独立的日常配置项 —— 它是「你要连哪台服务端」这个
+         配对动作的一部分。上一版把它拆成单独面板 + 单独保存按钮，等于给一个
+         只在配对时需要填的东西配了一套随时可用的编辑界面。
+
+      2. **配对即保存，配对后地址锁定。** 壳侧的 `bootstrap::on_paired` 在配对
+         成功时就把 `server_base_url` 写进配对档案（`Profile`），因此前端无需再
+         调 `set_server_base_url` —— 地址天然随配对一起保存。配对成功后地址与
+         设备信息一起锁定，要换服务端必须先「解除配对」（那本来就会清令牌，
+         语义一致）。
+
+      3. **保存不再有任何确认弹窗。** 旧实现有「确定把服务端切换为…？切换会清除
+         本机设备令牌…」的 confirm：那是在解释「已配对状态下单独改地址」的后果。
+         既然地址只能在配对时填（此时本机本来就没有绑定），就根本不存在「切换」
+         这件事 —— 没有的东西不需要警告。
+
+      已配对时地址仍**可见**（只读），用户要能自证「我连的是哪台」。
     -->
     <link rel="stylesheet" href="./styles.css" />
   </head>
@@ -16,68 +43,70 @@
     <div id="app">
       <header class="hd">
         <h1>harness 桌面端</h1>
-        <p class="sub">内置基线界面 · 远程 UI 未加载时的最小可用壳</p>
+        <p class="sub">服务端远程界面未加载时的内置兜底页</p>
       </header>
 
-      <!-- aria-live：状态变化对读屏器可播报（错误态是这台界面的主要输出） -->
-      <section id="server-status" class="card status" data-state="checking" aria-live="polite">
-        <strong class="line-title">服务端连接</strong>
-        <p class="line-detail">正在探测服务端…</p>
-      </section>
-
       <!--
-        执行引擎（Runner）生命周期状态。
-        与「服务端连接」分开两张卡：服务端可达但 Runner 可能已崩/在重连，
-        两者的排障动作完全不同（前者查网络/服务端，后者查本机进程）。
+        运行状态：三项合并为一组行式列表。
+
+        为什么仍分三行而不是一句总览：三者的排障动作完全不同
+        （服务端→查网络/服务端；执行引擎→查本机进程；本机能力→查客户端版本），
+        合并成一句话会丢掉「该去查哪一处」这条最有用的信息。
+        aria-live 保留：状态变化对读屏器可播报（错误态是这台界面的主要输出）。
       -->
-      <section id="runner-status" class="card status" data-state="checking" aria-live="polite">
-        <strong class="line-title">执行引擎</strong>
-        <p class="line-detail">正在读取执行引擎状态…</p>
-      </section>
-
-      <section id="capability-status" class="card status" data-state="checking" aria-live="polite">
-        <strong class="line-title">本机能力</strong>
-        <p class="line-detail">正在读取客户端能力清单…</p>
-      </section>
-
-      <section class="card actions">
-        <div class="action">
-          <button type="button" data-cmd="check_update" disabled>检查更新</button>
-          <p class="reason" data-reason-for="check_update"></p>
-        </div>
-        <div class="action">
-          <button type="button" data-cmd="open_settings" disabled>打开设置</button>
-          <p class="reason" data-reason-for="open_settings"></p>
-        </div>
-        <div class="action">
-          <button type="button" data-cmd="open_logs" disabled>查看日志</button>
-          <p class="reason" data-reason-for="open_logs"></p>
+      <section class="panel">
+        <h2 class="panel-title">运行状态</h2>
+        <div class="status-list">
+          <div id="server-status" class="status-row" data-state="checking" aria-live="polite">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="status-name">服务端</span>
+            <span class="line-detail">正在探测服务端…</span>
+          </div>
+          <div id="runner-status" class="status-row" data-state="checking" aria-live="polite">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="status-name">执行引擎</span>
+            <span class="line-detail">正在读取执行引擎状态…</span>
+          </div>
+          <div id="capability-status" class="status-row" data-state="checking" aria-live="polite">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="status-name">本机能力</span>
+            <span class="line-detail">正在读取客户端能力清单…</span>
+          </div>
         </div>
       </section>
 
       <!--
-        配对表单：未配对时显示，已配对时隐藏（与下方解除配对区块互斥）。
+        设备配对：地址 + 配对码 + 设备名。
 
-        为什么服务端地址要单独一项：壳的 pair_device 支持 server_base_url 可选参数
-        （缺省回落 http://127.0.0.1:5611）。没有这一项，只要服务端不跑在本机 5611
-        端口，用户就完全无法配对 —— 局域网/云服务器部署直接不可用。
-        默认值预填并允许留空（留空 = 用默认），本机自用场景下用户直接点「立即配对」即可。
+        ## 为什么地址是这里的第一项
+        用户的心智顺序是「连哪台 → 用什么码 → 这台叫什么」，地址决定了配对码
+        该去哪拿。把它排在配对码之后（或放进另一个面板）都会让用户先看到
+        「请输入配对码」却还不知道该连哪台。
+
+        ## 已配对时本面板隐藏，但地址仍以只读形式保留
+        见下方 #bound-server 区块 —— 「不可改」不等于「不可见」。
+
+        ## 配对成功后本机地址即被保存（无需再点保存）
+        壳侧 bootstrap::on_paired 会把 server_base_url 写进配对档案；
+        前端不再提供任何「保存配置」入口，也就不需要保存确认弹窗。
       -->
-      <section id="pairing" class="card actions" hidden>
-        <strong class="line-title">设备配对</strong>
-        <p class="hint">本机尚未绑定设备。输入配对码完成绑定，绑定后执行引擎会自动启动。</p>
+      <section id="pairing" class="panel" hidden>
+        <h2 class="line-title">设备配对</h2>
+        <p class="hint">填写服务端地址与配对码完成绑定，绑定后执行引擎会自动启动。</p>
 
         <div class="field">
-          <label for="pair-server">服务端地址</label>
+          <label for="server-url">服务端地址</label>
           <input
-            id="pair-server"
+            id="server-url"
             type="text"
             inputmode="url"
             autocomplete="off"
             spellcheck="false"
-            value="http://127.0.0.1:5611"
+            placeholder="http://127.0.0.1:5611"
           />
-          <span class="field-hint">留空则用默认；跨机部署填服务端 IP，如 192.168.1.5:5611</span>
+          <span class="field-hint">
+            留空用默认 http://127.0.0.1:5611；跨机部署填服务端 IP，协议与端口会自动补齐
+          </span>
         </div>
 
         <div class="field">
@@ -102,42 +131,73 @@
             maxlength="40"
             value="harness-desktop"
           />
-          <span class="field-hint">仅用于服务端展示，可留空使用默认值</span>
+          <span class="field-hint">仅用于服务端展示，可留空</span>
         </div>
 
         <div class="action">
-          <button type="button" data-cmd="pair_device" disabled>立即配对</button>
+          <button type="button" class="btn-primary" data-cmd="pair_device" disabled>
+            立即配对
+          </button>
           <p class="reason" data-reason-for="pair_device"></p>
         </div>
       </section>
 
       <!--
-        解除配对是**不可逆**操作（清掉密钥链令牌，只能重走配对码流程），
-        因此单独一块、带说明与二次确认，不和日常按钮混在一起。
+        已配对时的地址只读回显。
 
-        🔴 id 存在的理由：这张卡片的标题与文案由 main.ts 按「是否已配对」动态渲染。
-        原先它是纯静态的，导致「本机没配对却摆着一个可点的解除配对」—— 用户点下去
-        才发现没意义。判定逻辑见 src/desktop/deviceBond.ts。
-        已配对时才显示（与上方配对表单互斥）。
+        为什么单独一块而不是复用 #pairing 里的输入框：已配对时配对表单整块隐藏
+        （同屏再摆一个「立即配对」会与「解除配对」打架）。但「我连的是哪台」
+        必须仍然可见，故用一个不可编辑的只读行表达。
 
-        「退出登录」与「解除配对」严格正交（对齐移动端 signOut / resetPairing）：
-        登出只清会话、保留设备绑定；解绑才回到需要配对。
-        两者的区别必须写在按钮旁边，否则用户想换账号时会误点解绑。
+        `hidden` 由 main.ts 按 serverAddressEditable 取反控制。
       -->
-      <section id="device-binding" class="card actions danger" hidden>
-        <strong class="line-title">设备绑定</strong>
+      <section id="bound-server" class="panel" hidden>
+        <h2 class="line-title">服务端连接</h2>
+        <p class="hint" id="server-current">正在读取当前服务端地址…</p>
+        <p class="hint">地址随配对一起保存并锁定。要更换服务端，请先解绑本机。</p>
+      </section>
 
-        <div class="action" id="sign-out-row" hidden>
-          <button type="button" data-cmd="sign_out" disabled>退出登录</button>
-          <p class="reason" data-reason-for="sign_out"></p>
-          <p class="hint">仅退出账号，设备保持绑定，执行引擎继续在线。</p>
-        </div>
+      <!--
+        操作区（常显）：绑定状态回显 + 进入主界面 + 解除配对。
+
+        ## 本轮取消「保存配置」按钮
+        地址只在配对时填写、配对成功即由壳保存，因此不存在需要用户单独点一次
+        「保存」的时刻。留着它只会让人以为「改了地址得记得点保存」——
+        而实际上那个动作既不需要、也会引发「切换服务端」的误解与确认弹窗。
+        （壳侧 set_server_base_url 命令本身保留，只是本页不再提供入口。）
+
+        ## 配对成功后停在基线页
+        壳侧 pair_device 已移除自动导航（见 hd-host/gui.rs 注释）：
+        配对只显示成功状态，进对话界面由这里的「进入主界面」显式触发。
+        下次启动若已配对，壳的启动自续仍会自动进入 —— 那是日常形态，未改动。
+      -->
+      <section id="actions" class="panel">
+        <h2 class="line-title">操作</h2>
+
+        <!-- 绑定状态只读回显：由 main.ts 按 device_status 渲染（已绑定/未绑定/状态未知） -->
+        <p id="binding-status" class="hint binding-status">正在读取设备绑定状态…</p>
 
         <div class="action">
-          <button type="button" data-cmd="unpair_device" disabled>解除配对</button>
-          <p class="reason" data-reason-for="unpair_device"></p>
+          <button type="button" class="btn-primary" data-cmd="open_web_ui" disabled>
+            进入主界面
+          </button>
+          <p class="reason" data-reason-for="open_web_ui"></p>
         </div>
-        <p class="hint">解除后将清除本机保存的设备令牌，需要重新输入配对码才能继续使用。</p>
+
+        <div id="danger-divider" class="divider" role="presentation"></div>
+
+        <!--
+          解除配对是**不可逆**操作（清掉密钥链令牌，只能重走配对码流程），
+          因此用分隔线与危险色按钮单独隔开，不和日常操作混在一起。
+          它同时是「解锁服务端地址」的唯一途径。
+        -->
+        <div id="unpair-block" class="action">
+          <button type="button" class="btn-danger" data-cmd="unpair_device" disabled>
+            解除配对
+          </button>
+          <p class="reason" data-reason-for="unpair_device"></p>
+          <p class="hint">清除本机保存的设备令牌，地址将重新可编辑，需重新配对才能继续使用。</p>
+        </div>
       </section>
 
       <footer class="foot">

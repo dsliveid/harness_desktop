@@ -1,0 +1,7 @@
+{
+  "content_hash": "sha256:f524e13d519c85d89b943af3bf02424ad38e5dc5dc2c10908138c6375e35f604",
+  "kind": "package",
+  "name": "crosslang",
+  "risk": "readonly",
+  "version": "1.0.0"
+}

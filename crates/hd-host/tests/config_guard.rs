@@ -40,9 +40,7 @@ fn read_to_string(rel: &str) -> String {
 fn tauri_conf() -> serde_json::Value {
     let raw = read_to_string("tauri.conf.json");
     serde_json::from_str(&raw).unwrap_or_else(|e| {
-        panic!(
-            "tauri.conf.json 不是合法 JSON（{e}）。桌面壳启动时会直接失败，必须先修好格式"
-        )
+        panic!("tauri.conf.json 不是合法 JSON（{e}）。桌面壳启动时会直接失败，必须先修好格式")
     })
 }
 
@@ -246,7 +244,8 @@ fn remote_capability_is_minimal() {
 #[test]
 fn remote_capability_urls_actually_match_real_server_addresses() {
     let raw = read_to_string("capabilities/main-remote.json");
-    let cap: serde_json::Value = serde_json::from_str(&raw).expect("main-remote.json 必须是合法 JSON");
+    let cap: serde_json::Value =
+        serde_json::from_str(&raw).expect("main-remote.json 必须是合法 JSON");
     let urls: Vec<String> = cap
         .get("remote")
         .and_then(|v| v.get("urls"))

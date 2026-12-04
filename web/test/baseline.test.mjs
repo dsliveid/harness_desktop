@@ -47,12 +47,14 @@ async function loadBaseline({ fetchImpl, tauri, confirmImpl }) {
   // readyState=loading → 走 DOMContentLoaded 分支（与真实浏览器一致）
   doc.fire('DOMContentLoaded')
   await flush()
-  // 表单区块与输入框：供配对 / 服务端配置相关用例断言显隐与取值
-  // 2026-12：`#pair-server` 与 `#device-binding` 已随布局调整移除，
-  // 改由 `#unpair-block`（解除配对区块）与 `#binding-status`（状态回显）承载断言。
+  // 表单区块与输入框：供配对 / 地址锁定相关用例断言显隐与取值
+  // 2026-12 两轮调整后：
+  // - `#pair-server` / `#device-binding` / `#server-config` 均已移除；
+  // - 地址框 `#server-url` 现在是 #pairing 里的第一项；
+  // - 已配对时地址走 `#bound-server` 只读回显。
   const pairingSection = doc.querySelector('#pairing')
   const unpairBlock = doc.querySelector('#unpair-block')
-  const serverConfigSection = doc.querySelector('#server-config')
+  const boundServerSection = doc.querySelector('#bound-server')
   const bindingStatus = doc.querySelector('#binding-status')
   const pairCode = doc.querySelector('#pair-code')
   const pairName = doc.querySelector('#pair-name')
@@ -65,7 +67,7 @@ async function loadBaseline({ fetchImpl, tauri, confirmImpl }) {
     diag,
     pairingSection,
     unpairBlock,
-    serverConfigSection,
+    boundServerSection,
     bindingStatus,
     pairCode,
     pairName,
@@ -232,7 +234,7 @@ test('进入主界面：能力齐备时可点、点击发起 open_web_ui 并展�
   const { buttons, capability } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
     tauri: fakeTauri(
-      ['check_update', 'open_settings', 'open_logs', 'open_web_ui', 'unpair_device', 'pair_device', 'set_server_base_url', 'runner_status'],
+      ['open_web_ui', 'unpair_device', 'pair_device', 'runner_status'],
       { paired: true, deviceId: 'dev-1', online: true, signedIn: true, userLabel: 'alice' },
     ),
   })
@@ -331,8 +333,9 @@ test('浏览器端（无 __TAURI__）：所有按钮置灰并写明「当前为�
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
   })
 
-  // 2026-12 起界面只剩 4 个按钮（检查更新 / 打开设置 / 查看日志已移除）。
-  for (const cmd of ['pair_device', 'set_server_base_url', 'open_web_ui', 'unpair_device']) {
+  // 2026-12 两轮移除后界面只剩 3 个按钮：
+  // 检查更新/打开设置/查看日志（第一轮）、保存配置（第二轮）均已移除。
+  for (const cmd of ['pair_device', 'open_web_ui', 'unpair_device']) {
     assert.equal(buttons[cmd].btn.disabled, true, `${cmd} 应置灰`)
     // 置灰必须同时给原因：只置灰不解释会让用户以为程序坏了
     assert.match(buttons[cmd].reason.textContent, /当前为浏览器端/)
@@ -346,7 +349,7 @@ test('壳缺命令：只有缺失项置灰且 reason 带命令名，其余可点
   const { buttons, capability } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
     // 故意漏掉 open_web_ui
-    tauri: fakeTauri(['pair_device', 'set_server_base_url', 'unpair_device']),
+    tauri: fakeTauri(['pair_device', 'unpair_device']),
   })
 
   assert.equal(buttons['pair_device'].btn.disabled, true, '配对码为空，业务门禁先拦下')
@@ -363,13 +366,13 @@ test('壳能力齐备且已配对：全部可点且不显示任何 reason', asyn
     // 必须列出界面上的**全部** data-cmd，否则 `summarizeCapability` 会因
     // 「有按钮不可用」而降级为 warn —— 这是真实行为，不是测试放宽。
     tauri: fakeTauri(
-      ['open_web_ui', 'set_server_base_url', 'unpair_device', 'pair_device', 'runner_status'],
+      ['open_web_ui', 'unpair_device', 'pair_device', 'runner_status'],
       // 解除配对要可点，前置条件是**已配对**（业务门禁，见 deviceBond.ts）
       { paired: true, deviceId: 'dev-1', online: true, signedIn: true, userLabel: 'alice' },
     ),
   })
 
-  for (const cmd of ['open_web_ui', 'set_server_base_url', 'unpair_device']) {
+  for (const cmd of ['open_web_ui', 'unpair_device']) {
     assert.equal(buttons[cmd].btn.disabled, false, `${cmd} 应可点`)
     assert.equal(buttons[cmd].reason.textContent, '')
   }
@@ -488,35 +491,171 @@ test('🔴 已配对但会话未就绪：界面不再提供登录入口（交给
   assert.equal(buttons['unpair_device'].btn.disabled, false)
 })
 
-/* ============ 服务端地址配置（2026-11 新增） ============ */
+/* ============ 服务端地址（2026-12 第二轮：随配对保存并锁定） ============ */
 
-test('🔴 服务端配置区：常显（未配对时也要能看到「我在连哪台」）', async () => {
-  const { serverConfigSection } = await loadBaseline({
+test('🔴 需求1：服务端地址是设备配对表单的第一项', async () => {
+  const html = await readFile(INDEX_HTML, 'utf8')
+  const pairingStart = html.indexOf('id="pairing"')
+  const pairingEnd = html.indexOf('</section>', pairingStart)
+  assert.ok(pairingStart > 0, '必须存在 #pairing 面板')
+
+  const pairingHtml = html.slice(pairingStart, pairingEnd)
+  const urlIdx = pairingHtml.indexOf('id="server-url"')
+  const codeIdx = pairingHtml.indexOf('id="pair-code"')
+  const nameIdx = pairingHtml.indexOf('id="pair-name"')
+
+  assert.ok(urlIdx > 0, '服务端地址框必须位于设备配对面板内')
+  assert.ok(codeIdx > 0 && nameIdx > 0, '配对码与设备名也必须在配对面板内')
+  // 🔴 需求1 的核心断言：地址必须排在配对码与设备名之前
+  assert.ok(urlIdx < codeIdx, '服务端地址必须是配对表单的第一项（排在配对码之前）')
+  assert.ok(urlIdx < nameIdx, '服务端地址必须是配对表单的第一项（排在设备名之前）')
+
+  // 反向护栏：独立的「服务端连接」配置面板不得再存在（地址不再重复出现）
+  const { doc } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
-    tauri: fakeTauri(['set_server_base_url'], { paired: false }),
+    tauri: fakeTauri(['pair_device'], { paired: false }),
+  })
+  assert.equal(doc.querySelector('#server-config'), null, '独立的 #server-config 面板必须已移除')
+})
+
+test('🔴 需求3：界面上不再有「保存配置」按钮', async () => {
+  const { doc, buttons } = await loadBaseline({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
+    tauri: fakeTauri(['pair_device', 'open_web_ui', 'unpair_device'], { paired: false }),
   })
 
   assert.equal(
-    serverConfigSection.hidden,
-    false,
-    '未配对时也必须显示服务端配置：用户正是靠它确认该连哪台、或切换部署',
+    buttons['set_server_base_url'],
+    undefined,
+    '「保存配置」按钮必须移除：地址随配对一起保存，不存在单独的保存动作',
   )
+  // 反向护栏：HTML 里不得残留该 **data-cmd 属性**（不是任意文本提及 ——
+  // 注释里说明「本页不再提供 set_server_base_url 入口」是记录变更原因的必要文字，
+  // 用 includes 断言会被自己的注释判红，这是本项目真实踩过的坑）。
+  const html = await readFile(INDEX_HTML, 'utf8')
+  assert.ok(
+    !html.includes('data-cmd="set_server_base_url"'),
+    'index.html 不得残留 set_server_base_url 按钮入口',
+  )
+  assert.ok(doc)
 })
 
-test('🔴 服务端配置区：已配对时同样常显', async () => {
-  const { serverConfigSection } = await loadBaseline({
+test('🔴 需求2+3：配对成功即保存地址，且全程不弹任何 confirm', async () => {
+  // 两个断言对象：
+  // ① 配对请求确实带上了地址（保存动作由壳在 on_paired 里落 Profile）；
+  // ② 全程 globalThis.confirm 调用次数为 0 —— 没有「将切换服务地址」之类的弹窗。
+  let captured = null
+  let confirmCalls = 0
+  let paired = false
+  const { buttons, serverUrl, pairCode } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
-    tauri: fakeTauri(['set_server_base_url'], { paired: true, deviceId: 'dev-1' }),
+    // 用桩替换 confirm：一旦被调用就计数
+    confirmImpl: () => {
+      confirmCalls += 1
+      return true
+    },
+    tauri: {
+      core: {
+        invoke: async (cmd, args) => {
+          if (cmd === 'list_commands') return ['pair_device', 'unpair_device']
+          if (cmd === 'device_status') {
+            return {
+              paired,
+              online: true,
+              device_id: paired ? 'dev-new' : null,
+              server_base_url: paired ? 'http://192.168.1.5:9000' : null,
+            }
+          }
+          if (cmd === 'pair_device') {
+            captured = args
+            paired = true
+            return { accepted: true, message: '配对成功' }
+          }
+          return null
+        },
+      },
+    },
   })
 
-  assert.equal(serverConfigSection.hidden, false)
+  serverUrl.value = '192.168.1.5:9000'
+  serverUrl.fire('input')
+  pairCode.value = 'ABC123'
+  pairCode.fire('input')
+  await flush()
+  buttons['pair_device'].btn.fire('click')
+  await flush()
+
+  assert.ok(captured, '应真的调用了 pair_device')
+  assert.equal(
+    captured.serverBaseUrl,
+    'http://192.168.1.5:9000',
+    '地址必须随配对请求一起提交（即「配对即保存」）',
+  )
+  assert.equal(confirmCalls, 0, '🔴 配对与保存全程不得弹出任何确认框')
 })
 
-test('🔴 服务端地址：device_status 回传的当前地址会预填进输入框', async () => {
-  // 改造前地址只在配对时填一次，界面上再也看不到 —— 用户无法自证「连的是哪台」。
+test('🔴 需求2：未配对时地址可编辑（可填要连哪台服务端）', async () => {
   const { serverUrl } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
-    tauri: fakeTauri(['set_server_base_url'], {
+    tauri: fakeTauri(['pair_device'], { paired: false }),
+  })
+
+  assert.equal(serverUrl.disabled, false, '未配对时地址必须可编辑')
+})
+
+test('🔴 需求2：已配对时地址锁定不可改，且改用只读区块回显', async () => {
+  const { serverUrl, boundServerSection } = await loadBaseline({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
+    tauri: fakeTauri(['unpair_device'], {
+      paired: true,
+      deviceId: 'dev-1',
+      serverBaseUrl: 'http://192.168.1.5:5611',
+    }),
+  })
+
+  assert.equal(serverUrl.disabled, true, '已配对时地址必须锁定（取消配对后才能再调整）')
+  // 已配对时配对表单整块隐藏，但地址仍要以只读形式可见 —— 「不可改」不等于「不可见」
+  assert.equal(boundServerSection.hidden, false, '已配对时必须显示只读的地址回显区块')
+})
+
+test('🔴 需求2：解除配对后地址重新可编辑', async () => {
+  // 从「已配对」解绑回「未配对」，地址应重新可编辑 —— 这是需求2 的另一半。
+  let paired = true
+  const { buttons, serverUrl } = await loadBaseline({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
+    tauri: {
+      core: {
+        invoke: async (cmd) => {
+          if (cmd === 'list_commands') return ['pair_device', 'unpair_device']
+          if (cmd === 'device_status') {
+            return {
+              paired,
+              online: false,
+              device_id: paired ? 'dev-1' : null,
+              server_base_url: 'http://192.168.1.5:5611',
+            }
+          }
+          // unpair_device 成功：返回 null（unit），同时模拟副作用
+          paired = false
+          return null
+        },
+      },
+    },
+  })
+
+  assert.equal(serverUrl.disabled, true, '解绑前应处于锁定态')
+
+  buttons['unpair_device'].btn.fire('click')
+  await flush()
+
+  assert.equal(serverUrl.disabled, false, '🔴 解除配对后地址必须重新可编辑')
+})
+
+test('🔴 服务端地址：device_status 回传的当前地址会回填（已配对时显示实际生效值）', async () => {
+  // 用户配对时填的地址可能被壳归一（补协议/端口），回填让他看到实际生效值。
+  const { serverUrl } = await loadBaseline({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
+    tauri: fakeTauri(['unpair_device'], {
       paired: true,
       deviceId: 'dev-1',
       serverBaseUrl: 'http://192.168.1.5:5611',
@@ -526,84 +665,16 @@ test('🔴 服务端地址：device_status 回传的当前地址会预填进输�
   assert.equal(serverUrl.value, 'http://192.168.1.5:5611')
 })
 
-test('🔴 服务端地址提交：参数为 {serverBaseUrl}，且失败时原文上抛', async () => {
-  let captured = null
-  const { buttons, serverUrl } = await loadBaseline({
-    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
-    tauri: {
-      core: {
-        invoke: async (cmd, args) => {
-          if (cmd === 'list_commands') return ['set_server_base_url']
-          if (cmd === 'device_status') {
-            return { paired: true, online: true, device_id: 'dev-1', server_base_url: 'http://127.0.0.1:5611' }
-          }
-          if (cmd === 'set_server_base_url') {
-            captured = args
-            throw new Error('服务端地址不合法：缺少主机名')
-          }
-          return null
-        },
-      },
-    },
-  })
-
-  serverUrl.value = 'http://192.168.1.5:5611'
-  serverUrl.fire('input')
-  await flush()
-  buttons['set_server_base_url'].btn.fire('click')
-  await flush()
-
-  assert.ok(captured, '应真的调用了 set_server_base_url')
-  assert.equal(
-    captured.serverBaseUrl,
-    'http://192.168.1.5:5611',
-    '参数名必须是 camelCase（Tauri 2 的 snake_case → camelCase 映射）',
-  )
-  assert.match(buttons['set_server_base_url'].reason.textContent, /缺少主机名/)
-})
-
-test('🔴 服务端地址提交成功：展示壳侧返回的人话（含「需重新配对」提示）', async () => {
-  const { buttons, serverUrl } = await loadBaseline({
-    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
-    tauri: {
-      core: {
-        invoke: async (cmd) => {
-          if (cmd === 'list_commands') return ['set_server_base_url']
-          if (cmd === 'device_status') {
-            return { paired: true, online: true, device_id: 'dev-1' }
-          }
-          if (cmd === 'set_server_base_url') {
-            return {
-              server_base_url: 'http://10.0.0.9:5611',
-              requires_repair: true,
-              message: '已切换到 http://10.0.0.9:5611。请用新服务端生成的配对码重新绑定本机。',
-            }
-          }
-          return null
-        },
-      },
-    },
-  })
-
-  serverUrl.value = '10.0.0.9:5611'
-  serverUrl.fire('input')
-  await flush()
-  buttons['set_server_base_url'].btn.fire('click')
-  await flush()
-
-  assert.match(buttons['set_server_base_url'].reason.textContent, /重新绑定本机/)
-})
-
-test('🔴 服务端地址非法：前端拦下，不发起 IPC', async () => {
+test('🔴 服务端地址非法：前端拦下配对，不发起 IPC', async () => {
   let called = false
-  const { buttons, serverUrl } = await loadBaseline({
+  const { buttons, serverUrl, pairCode } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
     tauri: {
       core: {
         invoke: async (cmd) => {
-          if (cmd === 'list_commands') return ['set_server_base_url']
+          if (cmd === 'list_commands') return ['pair_device']
           if (cmd === 'device_status') return { paired: false }
-          if (cmd === 'set_server_base_url') {
+          if (cmd === 'pair_device') {
             called = true
             return null
           }
@@ -615,12 +686,14 @@ test('🔴 服务端地址非法：前端拦下，不发起 IPC', async () => {
 
   serverUrl.value = 'ftp://host:21'
   serverUrl.fire('input')
-  await flush()
-  buttons['set_server_base_url'].btn.fire('click')
+  pairCode.value = 'ABC123'
+  pairCode.fire('input')
   await flush()
 
+  assert.equal(buttons['pair_device'].btn.disabled, true, '地址非法时配对按钮应置灰')
+  buttons['pair_device'].btn.fire('click')
+  await flush()
   assert.equal(called, false, '非法地址不应发起 IPC')
-  assert.match(buttons['set_server_base_url'].reason.textContent, /https?|只支持/)
 })
 
 
@@ -872,95 +945,105 @@ test('🔴 回归：命令成功但返回 unit（null）时，不得报「未成
   assert.equal(buttons['unpair_device'].btn.disabled, true)
 })
 
-/* ============ 2026-12 布局与流程调整（三条需求的回归护栏） ============ */
+/* ============ 2026-12 第二轮流程调整（三条需求的回归护栏） ============ */
 
-test('🔴 需求3：服务端地址只有一处（配对表单不再自带地址框）', async () => {
+test('🔴 第二轮需求1：地址是配对表单首项，且不再有独立地址面板', async () => {
   const { doc, serverUrl } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
-    tauri: fakeTauri(['pair_device', 'set_server_base_url'], { paired: false }),
+    tauri: fakeTauri(['pair_device'], { paired: false }),
   })
 
-  assert.equal(
-    doc.querySelector('#pair-server'),
-    null,
-    '配对表单里的 #pair-server 必须彻底移除：两个地址框会让用户不知道该改哪个',
-  )
-  assert.ok(serverUrl, '唯一的地址框 #server-url（在「服务端连接」面板里）必须存在')
+  // 旧的独立面板与重复地址框都必须彻底消失
+  assert.equal(doc.querySelector('#server-config'), null, '独立的 #server-config 面板必须移除')
+  assert.equal(doc.querySelector('#pair-server'), null, '重复的 #pair-server 地址框必须移除')
+  assert.ok(serverUrl, '唯一的地址框 #server-url 必须存在')
 
-  // 反向护栏：全页只允许一个地址输入框 —— 用真实 index.html 的 inputmode=url 计数
+  // 全页只允许一个地址输入框
   const html = await readFile(INDEX_HTML, 'utf8')
   const urlInputs = [...html.matchAll(/inputmode="url"/g)]
   assert.equal(urlInputs.length, 1, `服务端地址输入框应只有 1 个，实际 ${urlInputs.length} 个`)
+
+  // 面板顺序：运行状态 → 设备配对 → 操作（不再有独立的服务端连接面板）
+  const pairingStart = html.indexOf('id="pairing"')
+  const actionsStart = html.indexOf('id="actions"')
+  assert.ok(pairingStart > 0 && actionsStart > 0, '配对面板与操作面板都必须存在')
+  assert.ok(actionsStart > pairingStart, '「操作」面板必须在配对表单之后')
 })
 
-test('🔴 需求1：保存配置与进入主界面是两个独立按钮（互不连带）', async () => {
-  let saved = 0
-  let opened = 0
-  const { buttons } = await loadBaseline({
+test('🔴 第二轮需求1：地址排在配对码之前（配对表单第一项）', async () => {
+  const html = await readFile(INDEX_HTML, 'utf8')
+  const pairingStart = html.indexOf('id="pairing"')
+  const pairingEnd = html.indexOf('</section>', pairingStart)
+  const pairingHtml = html.slice(pairingStart, pairingEnd)
+
+  const urlIdx = pairingHtml.indexOf('id="server-url"')
+  const codeIdx = pairingHtml.indexOf('id="pair-code"')
+  assert.ok(urlIdx > 0, '地址框必须在配对面板内')
+  assert.ok(urlIdx < codeIdx, '🔴 地址必须是配对表单的第一项（排在配对码之前）')
+})
+
+test('🔴 第二轮需求3：不再有「保存配置」按钮，也没有任何保存弹窗', async () => {
+  let confirmCalls = 0
+  const { buttons, serverUrl, pairCode } = await loadBaseline({
     fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
+    confirmImpl: () => {
+      confirmCalls += 1
+      return true
+    },
     tauri: {
       core: {
         invoke: async (cmd) => {
-          if (cmd === 'list_commands') return ['set_server_base_url', 'open_web_ui']
+          if (cmd === 'list_commands') return ['pair_device', 'open_web_ui']
           if (cmd === 'device_status') return { paired: false, online: false }
-          if (cmd === 'set_server_base_url') {
-            saved += 1
-            return { server_base_url: 'http://127.0.0.1:5611', requires_repair: false, message: '已保存' }
-          }
-          if (cmd === 'open_web_ui') {
-            opened += 1
-            return null
-          }
+          if (cmd === 'pair_device') return { accepted: true, message: '配对成功' }
           return null
         },
       },
     },
   })
 
-  // 两个按钮各自独立存在
-  assert.ok(buttons['set_server_base_url'].btn, '「保存配置」按钮必须存在')
-  assert.ok(buttons['open_web_ui'].btn, '「进入主界面」按钮必须存在')
-
-  // 点保存只保存，不得连带发起导航 —— 这正是需求1要分开的两件事
-  buttons['set_server_base_url'].btn.fire('click')
+  assert.equal(
+    buttons['set_server_base_url'],
+    undefined,
+    '🔴 「保存配置」按钮必须彻底移除：地址随配对保存，不存在单独的保存动作',
+  )
+  // 走一遍完整配对流程，确认全程无 confirm
+  serverUrl.value = 'http://127.0.0.1:5611'
+  serverUrl.fire('input')
+  pairCode.value = 'ABC123'
+  pairCode.fire('input')
   await flush()
-  assert.equal(saved, 1, '点「保存配置」应发起 set_server_base_url')
-  assert.equal(opened, 0, '🔴 保存配置不得连带打开主界面')
-
-  // 点进入主界面只导航，不得连带保存
-  buttons['open_web_ui'].btn.fire('click')
+  buttons['pair_device'].btn.fire('click')
   await flush()
-  assert.equal(opened, 1, '点「进入主界面」应发起 open_web_ui')
-  assert.equal(saved, 1, '🔴 进入主界面不得连带再次保存配置')
+  assert.equal(confirmCalls, 0, '🔴 配对（含保存地址）全程不得弹出任何确认框')
 })
 
-test('🔴 需求3：保存配置按钮位于底部操作区（不在地址面板内）', async () => {
-  const html = await readFile(INDEX_HTML, 'utf8')
-  // 取两个面板的文本区间，断言按钮归属
-  const serverConfigStart = html.indexOf('id="server-config"')
-  const pairingStart = html.indexOf('id="pairing"')
-  const actionsStart = html.indexOf('id="actions"')
-  assert.ok(serverConfigStart > 0 && pairingStart > 0 && actionsStart > 0, '三个面板都必须存在')
+test('🔴 第二轮需求2：已配对时地址锁定，未配对/解绑后可编辑', async () => {
+  // 三态闭环：已配对 → 锁定；解除配对 → 解锁。
+  let paired = true
+  const { buttons, serverUrl } = await loadBaseline({
+    fetchImpl: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
+    tauri: {
+      core: {
+        invoke: async (cmd) => {
+          if (cmd === 'list_commands') return ['pair_device', 'unpair_device']
+          if (cmd === 'device_status') {
+            return {
+              paired,
+              online: false,
+              device_id: paired ? 'dev-1' : null,
+              server_base_url: 'http://127.0.0.1:5611',
+            }
+          }
+          paired = false
+          return null
+        },
+      },
+    },
+  })
 
-  // 服务端连接必须排在设备配对**之前**（需求3：服务端连接到配对上面）
-  assert.ok(
-    serverConfigStart < pairingStart,
-    '「服务端连接」面板必须排在「设备配对」之前',
-  )
-  // 底部操作区在最后
-  assert.ok(actionsStart > pairingStart, '「操作」面板必须在配对表单之后（最底部）')
-
-  const saveBtnIdx = html.indexOf('data-cmd="set_server_base_url"')
-  const webUiBtnIdx = html.indexOf('data-cmd="open_web_ui"')
-  assert.ok(
-    saveBtnIdx > actionsStart,
-    '「保存配置」按钮必须在底部操作区内，而不是地址面板里',
-  )
-  assert.ok(webUiBtnIdx > actionsStart, '「进入主界面」按钮必须在底部操作区内')
-
-  // 地址面板里不得再出现保存按钮
-  assert.ok(
-    !html.slice(serverConfigStart, pairingStart).includes('set_server_base_url'),
-    '「服务端连接」面板里不应再有保存按钮（保存动作统一在底部操作区）',
-  )
+  assert.equal(serverUrl.disabled, true, '已配对时地址必须锁定')
+  buttons['unpair_device'].btn.fire('click')
+  await flush()
+  assert.equal(serverUrl.disabled, false, '解绑后地址必须重新可编辑')
 })

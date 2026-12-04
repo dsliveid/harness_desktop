@@ -135,16 +135,19 @@ async function probeServer(): Promise<ServerState> {
 /**
  * 界面上的按钮 → 对应壳命令（单一数据源，避免 HTML 与逻辑漂移）。
  *
- * 2026-12：`check_update` / `open_settings` / `open_logs` 已从界面移除，
- * 因此不在此列 —— 它们留在 `COMMANDS` 常量里是因为壳（hd-host）仍注册这三个
- * 命令、事件名仍是跨进程契约；只是本页不再提供入口。三者若仍列在这里，
- * 能力探测会把「壳缺某个用不到的命令」也算进不可用项，导致整块状态变黄。
+ * 2026-12 两轮移除后，本页只剩四个动作：
+ * - `check_update` / `open_settings` / `open_logs`（第一轮移除）：壳内辅助动作，
+ *   占了三个同权重按钮却与日常操作无关；
+ * - `set_server_base_url`（第二轮移除）：地址改为**配对时填写、配对成功即由壳
+ *   保存**（`bootstrap::on_paired` 写 Profile），本页不再需要独立保存入口。
+ *
+ * 它们都仍留在 `COMMANDS` 常量里、壳侧命令与 capabilities 白名单也保留 ——
+ * 界面不提供入口 ≠ 删除契约。但**绝不能**再列进本数组：能力探测会把「壳缺某个
+ * 本页用不到的命令」也算成不可用项，让整块状态误变黄。
  */
 const BUTTON_COMMANDS = [
   // 进入主界面：手动兜底导航入口（配对/自续成功时壳会自动导航，这里是重试通道）。
   COMMANDS.openWebUi,
-  // 服务端地址配置：旧壳没有该命令时必须置灰并说明，而不是点了才失败。
-  COMMANDS.setServerBaseUrl,
   // 解绑按钮也要参与能力探测：壳太旧时它必须置灰，而不是点了才报错。
   COMMANDS.unpairDevice,
   // 配对按钮同理：旧壳没有 pair_device 时必须置灰并说明，而不是点了才失败。
@@ -183,13 +186,8 @@ function businessGate(
     return null
   }
 
-  // 服务端地址保存：要求输入能归一成合法 URL（与壳侧同一套规则）。
-  // 空输入视为「用默认地址」，不算非法 —— 与配对表单的 serverUrl 同口径。
-  if (cmd === COMMANDS.setServerBaseUrl) {
-    const reason = refreshServerUrlValidation()
-    if (reason !== null) return { text: reason, tone: 'warn' }
-    return null
-  }
+  // 2026-12：`set_server_base_url` 已从界面移除（地址随配对保存），
+  // 故这里不再有它的业务门禁分支 —— 没有按钮就不需要门禁。
 
   return null
 }
@@ -443,30 +441,33 @@ function bindActions(): void {
   // （详见 deviceBond.ts 的 bondVisibility 文档）。取而代之的是服务端地址
   // 配置区，它的即时校验见下方 server-url 的 input 监听。
 
-  // 服务端地址配置区：即时校验 + 用当前生效地址预填。
-  // 预填很关键：用户需要看到「我现在连的是哪台」，而不是一个空输入框。
+  // 服务端地址输入框：它是**配对表单的第一项**（2026-12 第二轮调整）。
+  // 即时校验仍然需要 —— 它现在只服务于「立即配对」的门禁与红框高亮。
   const serverUrlInput = el<HTMLInputElement>('#server-url')
   if (serverUrlInput) {
     serverUrlInput.addEventListener('input', () => {
       // 标记「用户已动过这个框」：之后的状态刷新不再覆盖他的输入。
-      // 否则用户正改到一半、某次 refresh 就会把值重置回服务端地址 —— 极烦人。
+      // 否则用户正改到一半、某次 refresh 就会把值重置回已保存地址 —— 极烦人。
       serverUrlInput.dataset['touched'] = '1'
       refreshServerUrlValidation()
-      // 🔴 这个输入框同时是「保存配置」的入参与「立即配对」的地址入参，
-      // 一次输入要同时刷新两道门禁（否则改完地址，配对按钮仍按旧地址判合法性）。
+      // 🔴 地址是配对参数，改动必须立刻重算「立即配对」的门禁
+      // （否则改完地址后配对按钮仍按旧地址判合法性）。
       refreshActionsWithCurrentState()
     })
+    // 2026-12 移除：原 Enter 键触发「保存配置」——该按钮已不存在。
+    // 这里改为让 Enter 直接触发配对（与在配对码框里按 Enter 同效），
+    // 但只在地址框处于可编辑态（未配对）时生效。
     serverUrlInput.addEventListener('keydown', (ev) => {
-      if ((ev as KeyboardEvent).key === 'Enter') {
-        const btn = document.querySelector<HTMLButtonElement>(
-          `button[data-cmd="${COMMANDS.setServerBaseUrl}"]`,
-        )
-        if (btn && !btn.disabled) void handleAction(btn)
-      }
+      if ((ev as KeyboardEvent).key !== 'Enter') return
+      if (serverUrlInput.disabled) return
+      const btn = document.querySelector<HTMLButtonElement>(
+        `button[data-cmd="${COMMANDS.pairDevice}"]`,
+      )
+      if (btn && !btn.disabled) void handleAction(btn)
     })
   }
 
-  // 服务端地址预填默认值（2026-12：只剩这一处地址框，故预填目标随之收敛）。
+  // 服务端地址预填默认值（未配对时）。
   // 为什么不只依赖 HTML 的 placeholder：远程热更下发的 HTML 未必带该项，而
   // 地址空着会让用户以为「不填不行」。由 JS 兜底可确保默认值一定可见。
   if (serverUrlInput && serverUrlInput.value.trim() === '') {
@@ -476,8 +477,8 @@ function bindActions(): void {
 
 const ACTION_FEEDBACK: Record<string, string> = {
   [COMMANDS.openWebUi]: '正在打开主界面…（已配对时会自动免登录直达）',
-  // 服务端地址成功分支走 submitServerUrl（带壳侧返回的人话）；这里是兜底。
-  [COMMANDS.setServerBaseUrl]: '已保存服务端地址',
+  // 2026-12 移除：`set_server_base_url` 的反馈文案随按钮一起删除
+  //（地址现在只在配对成功时保存，反馈走 submitPairing 的配对成功文案）。
   [COMMANDS.unpairDevice]: '已解除配对：设备令牌已清除，请重新输入配对码完成绑定',
   // 工作区设置是**三态**命令（见 handleWorkspaceRootsResult），这里的文案只覆盖
   // 「已保存并同步」那一档；另两档由判据分支给出，故不放进这张表。
@@ -655,8 +656,11 @@ function readServerUrlInput(): string {
 /**
  * 服务端地址校验（前端第一道，壳侧 `normalize_server_base_url` 是第二道）。
  *
- * 复用配对表单的 `normalizeServerUrl` —— 两条路径必须同一套规则，否则会出现
- * 「配对被拒、改地址却通过」这种自相矛盾的体验。
+ * 复用配对表单的 `normalizeServerUrl` —— 校验规则必须与壳侧同一套，否则会出现
+ * 「配对被拒、但本地看着合法」这种自相矛盾的体验。
+ *
+ * 2026-12：本函数现在只负责**给配对表单的地址框挂校验高亮**（保存链路已随
+ * `set_server_base_url` 入口一起移除），返回值供配对门禁复用。
  *
  * @returns 失败原因（`null` = 合法）
  */
@@ -667,87 +671,18 @@ function refreshServerUrlValidation(): string | null {
   return result.ok ? null : result.reason
 }
 
-/**
- * 提交服务端地址变更（**会清设备令牌，必须先二次确认**）。
- *
- * ## 为什么必须显式确认
- *
- * 改地址会清掉设备令牌（令牌由原服务端签发，新服务端不认），本机随之回到
- * 「未配对」。这比「解除配对」更隐蔽 —— 用户往往只想着「改个 IP」，
- * 并不知道会掉绑定。所以确认文案必须把后果说全。
- *
- * ## 「地址没变」是一条正常路径，不是失败
- *
- * 壳侧对同一地址是幂等的（返回 `requires_repair: false`）。界面必须把这种情况
- * 如实表达为「无需修改」，而不是报错 —— 用户很可能只是想确认当前配置。
- */
-async function submitServerUrl(reasonBox: HTMLElement): Promise<void> {
-  const validation = normalizeServerUrl(readServerUrlInput())
-  if (!validation.ok) {
-    reasonBox.textContent = validation.reason
-    reasonBox.className = toneToReasonClass('error')
-    return
-  }
-
-  const confirmed = globalThis.confirm(
-    `确定把服务端切换为 ${validation.url} 吗？\n\n` +
-      '切换会清除本机保存的设备令牌（令牌由原服务端签发，新服务端无法识别），' +
-      '本机将回到「未配对」状态，需要用新服务端生成的配对码重新绑定。',
-  )
-  if (!confirmed) return
-
-  busyCommand = COMMANDS.setServerBaseUrl
-  refreshActionsWithCurrentState()
-
-  let outcome: { ok: boolean; text: string }
-  try {
-    const result = await callResult<unknown>(COMMANDS.setServerBaseUrl, {
-      serverBaseUrl: validation.url,
-    })
-    if (result.ok) {
-      const info = normalizeServerUrlResult(result.value)
-      outcome = {
-        ok: true,
-        text: info?.message ?? `已保存服务端地址 ${validation.url}`,
-      }
-    } else {
-      outcome = { ok: false, text: result.reason }
-    }
-  } catch (err) {
-    outcome = { ok: false, text: `保存失败：${String(err)}` }
-  }
-
-  busyCommand = null
-  // 无论成功与否都刷新：成功后绑定态会变成「未配对」，配对表单要出现。
-  await refreshStatusPanels()
-  reasonBox.textContent = outcome.text
-  reasonBox.className = toneToReasonClass(outcome.ok ? 'ok' : 'error')
-}
-
-/**
- * 归一 `set_server_base_url` 响应（宽松，永不 throw —— 对齐其它归一函数）。
- */
-function normalizeServerUrlResult(
-  raw: unknown,
-): { serverBaseUrl: string; requiresRepair: boolean; message: string } | null {
-  if (!raw || typeof raw !== 'object') return null
-  const rec = raw as {
-    server_base_url?: unknown
-    requires_repair?: unknown
-    message?: unknown
-  }
-  const url = typeof rec.server_base_url === 'string' ? rec.server_base_url.trim() : ''
-  return {
-    serverBaseUrl: url,
-    requiresRepair: rec.requires_repair === true,
-    message:
-      typeof rec.message === 'string' && rec.message.trim() !== ''
-        ? rec.message.trim()
-        : url
-          ? `已保存服务端地址 ${url}`
-          : '服务端地址已保存',
-  }
-}
+// 🔴 2026-12 移除：`submitServerUrl()` 与 `normalizeServerUrlResult()` 整段删除。
+//
+// 它们是「独立保存服务端地址」这条链路的全部实现，包含那个
+// 「确定把服务端切换为 …？切换会清除本机设备令牌…」的 confirm 弹窗。
+//
+// 删除理由（用户口径，也是更正确的语义）：
+//   地址只在**配对时**填写，而配对时本机本来就没有绑定 —— 不存在「从 A 服务端
+//   切到 B 服务端」这件事，自然也不需要为「切换」警告用户后果。地址由壳在
+//   `bootstrap::on_paired` 里随配对一起写进 Profile，不需要前端再保存一次。
+//
+// 壳侧 `set_server_base_url` 命令仍然保留（capabilities 白名单未动）：
+// 它是「已配对状态下换服务端」的合法底层能力，只是本页不再提供入口。
 
 async function handleAction(btn: HTMLButtonElement): Promise<void> {
   const cmd = btn.dataset['cmd'] ?? ''
@@ -762,12 +697,8 @@ async function handleAction(btn: HTMLButtonElement): Promise<void> {
     return
   }
 
-  // 服务端地址：同样需要多参数，且成功后绑定态会变为「未配对」，要切换整块 UI。
-  if (cmd === COMMANDS.setServerBaseUrl) {
-    if (!reasonBox) return
-    await submitServerUrl(reasonBox)
-    return
-  }
+  // 2026-12 移除：`set_server_base_url` 的独立提交分支（submitServerUrl）
+  // 已随按钮一起删除 —— 地址只随配对保存，不再有单独的保存动作。
 
   // 不可逆操作先确认。用户取消时保持原状态，不写任何反馈文案
   // （写「已取消」会让 reason 行看起来像出过错）。
@@ -826,9 +757,13 @@ async function renderDeviceBinding(): Promise<ReturnType<typeof presentBond>> {
   // 同屏同时出现「立即配对」和「解除配对」会让用户不知道该点哪个。
   const pairingSection = el<HTMLElement>('#pairing')
   if (pairingSection) pairingSection.hidden = !visibility.showPairingForm
-  // 服务端连接配置：恒显示（配对态无关），它是随时可查可改的配置项。
-  const serverSection = el<HTMLElement>('#server-config')
-  if (serverSection) serverSection.hidden = !visibility.showServerConfig
+
+  // 2026-12 第二轮：地址随配对保存并锁定。
+  // - 未配对 → 地址框在配对表单里第一项，可编辑；
+  // - 已配对 → 配对表单整块隐藏，改用 #bound-server 只读回显当前地址
+  //   （「不可改」不等于「不可见」：用户要能自证我连的是哪台）。
+  const boundServerSection = el<HTMLElement>('#bound-server')
+  if (boundServerSection) boundServerSection.hidden = visibility.serverAddressEditable
 
   // 「解除配对」区块的显隐：未配对时整体隐藏（留一个灰着的解绑按钮只会让人困惑）。
   // 2026-12：改用显式 id（#unpair-block / #danger-divider）而不是遍历 parentElement —— 
@@ -839,22 +774,33 @@ async function renderDeviceBinding(): Promise<ReturnType<typeof presentBond>> {
   const dangerDivider = el<HTMLElement>('#danger-divider')
   if (dangerDivider) dangerDivider.hidden = !visibility.showUnpair
 
-  // 当前生效地址回显 + 输入框预填（只在输入框为空或用户没在编辑时预填，
-  // 否则会打断正在输入的人 —— 用户改了半截地址、刷新一次就被覆盖，体验极差）。
+  // 当前生效地址回显（只读区块用）+ 输入框预填/锁定
   const currentLine = el<HTMLElement>('#server-current')
   if (currentLine) {
     // 🔴 三档文案，不能只有「正在读取…」一档：
     // 浏览器端（无壳）与 device_status 失败时永远读不到地址，若还写「正在读取」
-    // 就是一句永不兑现的承诺（用户会一直等）。此时如实说「读不到」并指向输入框。
+    // 就是一句永不兑现的承诺（用户会一直等）。此时如实说「读不到」。
     currentLine.textContent = serverBaseUrlSeen
       ? `当前连接：${serverBaseUrlSeen}`
       : raw.ok
-        ? '尚未绑定设备，保存或配对后生效'
-        : '无法从客户端读取当前地址（未运行在桌面客户端内？）下方输入框的值将用于连接'
+        ? '尚未绑定设备'
+        : '无法从客户端读取当前地址（未运行在桌面客户端内？）'
   }
   const serverInput = el<HTMLInputElement>('#server-url')
-  if (serverInput && !serverInput.dataset['touched'] && serverBaseUrlSeen) {
-    serverInput.value = serverBaseUrlSeen
+  if (serverInput) {
+    // 🔴 锁定语义（需求2）：已配对时地址不可更改，只能先解除配对。
+    // 用 disabled 而不是 readonly：readonly 仍会被选中/复制且视觉上像可编辑，
+    // 而这里的语义是「这一项已由配对档案固定」。同时禁用可避免 Enter 键误触发配对。
+    serverInput.disabled = !visibility.serverAddressEditable
+
+    // 预填/回填：
+    // - 已配对 → 回填当前生效地址（用户刚配对时若地址被服务端归一，要看到实际值）；
+    // - 未配对 → 只在输入框为空且用户没动过时预填，避免打断正在输入的人。
+    if (!visibility.serverAddressEditable && serverBaseUrlSeen) {
+      serverInput.value = serverBaseUrlSeen
+    } else if (!serverInput.dataset['touched'] && serverBaseUrlSeen) {
+      serverInput.value = serverBaseUrlSeen
+    }
   }
 
   // 绑定状态只读回显：把「已绑定 / 未绑定」直接写成一句话，用户不必去读小字。
@@ -882,8 +828,8 @@ async function renderDeviceBinding(): Promise<ReturnType<typeof presentBond>> {
   // 表单出现后，立即按当前（预填的）输入算一次门禁，
   // 否则「立即配对」会停在 HTML 里的初始 disabled 上，用户还以为不许点。
   if (visibility.showPairingForm) refreshPairingValidation()
-  // 服务端地址同理：显示时立即校验一次，让「保存配置」立即反映当前输入状态。
-  if (visibility.showServerConfig) refreshServerUrlValidation()
+  // 地址框在可编辑态时才需要算校验高亮（已配对时它是 disabled，校验无意义）。
+  if (visibility.serverAddressEditable) refreshServerUrlValidation()
 
   return view
 }

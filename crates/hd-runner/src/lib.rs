@@ -26,6 +26,7 @@ pub mod cli;
 pub mod frames;
 pub mod heartbeat;
 pub mod idempot;
+pub mod installer;
 pub mod ipc;
 pub mod progress;
 pub mod reconnect;
@@ -33,8 +34,14 @@ pub mod router;
 pub mod supervisor;
 pub mod transport;
 
-pub use capabilities::{capabilities_hash, capabilities_of, snapshot as capabilities_snapshot};
-pub use cli::{run_cli, EXIT_NO_AUTH};
+pub use capabilities::{
+    capabilities_hash, capabilities_of, installed_tools_of, local_report, reportable_capabilities,
+    snapshot as capabilities_snapshot, PLUGIN_TOOL_PREFIX,
+};
+pub use cli::{
+    build_tool_router, dispatch_once, run_cli, run_with_auth, LocalDispatchOutcome,
+    DEFAULT_LOCAL_TIMEOUT, EXIT_NO_AUTH,
+};
 pub use frames::{error_envelope, fs_list_result_envelope, FrameOutcome};
 pub use heartbeat::HeartbeatPolicy;
 pub use idempot::{

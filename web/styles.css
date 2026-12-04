@@ -226,6 +226,26 @@ body {
 }
 
 /*
+ * 已配对时地址框被锁定（需求2）。
+ *
+ * 用 disabled 而不是 readonly：语义是「这一项已由配对档案固定」，不是「暂不可编辑」。
+ * 视觉上必须明确区别于可编辑态 —— 否则用户会以为能改、点了没反应，比直接置灰更糟。
+ * 这里用「降亮度 + 透明背景 + not-allowed 光标」，并保留文字可读性
+ * （用户要能自证我连的是哪台）。
+ */
+.field input:disabled {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+/* 禁用态不得再挂校验红框：它已不参与校验（无效输入不该在锁定态飘红） */
+.field input:disabled.is-invalid {
+  border-color: var(--border);
+}
+
+/*
  * 输入校验不通过时的高亮（由 main.ts 按校验结果挂类）。
  * 用红色边框而非红色文字：错误原因已写在 reason 行里，这里只需指出是哪个框。
  */

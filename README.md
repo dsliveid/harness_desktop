@@ -227,8 +227,8 @@ cargo test -p hd-protocol      # 只验协议 golden fixture
 cargo test -p hd-core          # 只验安全闸门（路径越界/软链/脱敏）
 
 # 构建
-cargo build -p hd-runner --bin hd-runner --release
-cargo build -p hd-host --release --features gui,custom-protocol
+cargo build -p hd-host --bin hd-cli                 # 无窗口 CLI（refs Agent/CI；不需要 gui feature）
+cargo build -p hd-host --release --features gui,custom-protocol   # GUI 桌面端（唯一发布产物）
 
 # 基线 UI 构建 + 同步进宿主壳
 cd web && npm ci && npm run build && cd ..

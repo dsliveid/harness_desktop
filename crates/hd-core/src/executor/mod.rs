@@ -12,6 +12,11 @@
 //!   由 router 取小（executor 无权给自己放宽）。
 
 pub mod fs;
+pub mod fs_glob;
+pub mod fs_grep;
+pub mod fs_outline;
+pub mod fs_read;
+pub mod fs_util;
 
 use std::time::{Duration, Instant};
 
@@ -201,7 +206,9 @@ impl ExecError {
 /// 执行器。实现者只关心「怎么做」，不关心「准不准做」（那是 [`crate::security::guard::Guarded`] 的事）。
 #[async_trait]
 pub trait Executor: Send + Sync {
-    /// 工具名，需与服务端 dispatch 的工具名逐字一致（如 `fs.list`）。
+    /// 工具名，需与服务端 dispatch 的工具名逐字一致（如 `list_dir` / `read_file`）。
+    /// 服务端真源：`harness_go/internal/plugins/fs/manifest.json` 的 `tools[].name`。
+    /// 🔴 严禁在此建立别名（`fs.list` → `list_dir` 之类的兼容映射一律禁止）。
     fn tool_name(&self) -> &'static str;
 
     /// 声明默认超时与最大输出；router 会与 deadline 取小值。

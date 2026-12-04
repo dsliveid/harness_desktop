@@ -13,6 +13,16 @@ default = []
 #    这样 `cargo test -p hd-host` 在任意环境都能秒级跑完。
 gui = ["dep:tauri", "dep:tauri-plugin-single-instance"]
 
+# 测试专用 bin 门控（P3 顺带小修）。
+#
+# 启用后才会构建 `src/bin/fake_runner.rs` —— 它是 `tests/daemon_e2e.rs` /
+# `tests/supervise_e2e.rs` 通过 `CARGO_BIN_EXE_fake_runner` 拉起的假子进程。
+# 默认关闭：常规 `cargo build` 不该往发行产物里塞一个只有测试用的小 exe。
+#
+# 跑完整 e2e：
+#   cargo test -p hd-host --features test-bin
+test-bin = []
+
 # 🔴 Tauri 2 的强约定：release 构建必须开 `custom-protocol`，否则前端资源
 # **不会**被嵌入二进制，可执行文件一启动就因找不到 `frontendDist` 而退出。
 #
@@ -99,6 +109,62 @@ regex = "1"
 name = "hd-host"
 path = "src/main.rs"
 required-features = ["gui"]
+
+# 🔴 `hd-cli`：**刻意不写 `required-features`**。
+#
+# 本 bin 的全部价值就是「在无 WebView2 的环境里也能跑」。它只依赖纯逻辑层
+# （`hd_runner::run_with_auth` / `hd_host::vault`），不碰任何 `tauri::` API，
+# 因此 `cargo build -p hd-host --bin hd-cli`（**不带** `--features gui`）必须成功。
+# 一旦有人给它加上 `required-features = ["gui"]`，这条 CLI 就再也装不到 CI 上。
+[[bin]]
+name = "hd-cli"
+path = "src/bin/hd_cli.rs"
+
+# 假 Runner：集成测试用的最小子进程（`tests/daemon_e2e.rs` / `supervise_e2e.rs`
+# 通过 `CARGO_BIN_EXE_fake_runner` 引用它）。
+#
+# ## 为什么需要显式门控（P3 顺带小修）
+#
+# 它曾是「无条件 `[[bin]]`」：常规 `cargo build` 会顺手多产一个 `fake_runner.exe`
+# 打进发行包，用户看到多一个不知道干什么的可执行文件。
+#
+# ## 为什么用 `required-features` 而不是 `#[cfg(test)]`
+#
+# `#[cfg(test)]` 只作用于**测试编译**，而 `CARGO_BIN_EXE_<name>` 要求该 bin 作为
+# 普通目标被构建 —— 加了 `cfg(test)` 反而会让 e2e 断言 `exe.is_file()` 失败。
+# 用 feature `test-bin` 门控既能「默认不产」，又能让测试显式开：
+#
+# ```powershell
+# cargo test -p hd-host --features test-bin    # e2e 需要它
+# ```
+#
+# ⚠️ 既有 `daemon_e2e.rs` / `supervise_e2e.rs` 依赖 `CARGO_BIN_EXE_fake_runner`，
+# 因此 `test-bin` 必须同时被挂到 **dev-dependencies 无法触发的路径**上 ——
+# 见 `[[test]]` 段里的同名 feature 声明与下方注解。
+[[bin]]
+name = "fake_runner"
+path = "src/bin/fake_runner.rs"
+required-features = ["test-bin"]
+
+# 两个 e2e 都 `env!("CARGO_BIN_EXE_fake_runner")`：该内建宏在 bin 未被构建时
+# **编译期**就会失败。因此必须与上面同一个 feature 门控，否则默认
+# `cargo test --workspace` 会直接编不过（不是跳过，是编译错误）。
+#
+# 代价（明确记录，不静默）：默认 `cargo test --workspace` 会跳过这两个文件。
+# 完整门禁请用：
+#
+# ```powershell
+# cargo test -p hd-host --features test-bin
+# ```
+[[test]]
+name = "daemon_e2e"
+path = "tests/daemon_e2e.rs"
+required-features = ["test-bin"]
+
+[[test]]
+name = "supervise_e2e"
+path = "tests/supervise_e2e.rs"
+required-features = ["test-bin"]
 
 # 🔴 build.rs 是**必需**的，用来在 gui 构建时编入 Windows manifest。
 #

@@ -177,11 +177,7 @@ pub fn resolve_snapshot(
 ///
 /// 第二个条件保证「用户进主界面后的远程页加载事件」**不会**覆盖真快照 ——
 /// 那会让「返回设置界面」把窗口导航回远程页，退化成点了没反应。
-pub fn should_capture_on_page_load(
-    existing: Option<&str>,
-    page_url: &str,
-    dev_port: u16,
-) -> bool {
+pub fn should_capture_on_page_load(existing: Option<&str>, page_url: &str, dev_port: u16) -> bool {
     let existing_usable = matches!(existing, Some(u) if is_usable_baseline_url(u));
     !existing_usable && looks_like_local_baseline(page_url, dev_port)
 }
@@ -258,7 +254,10 @@ mod tests {
         // 缺失/非法/无端口 → 默认 1420
         assert_eq!(dev_port_from_dev_url(None), DEFAULT_DEV_PORT);
         assert_eq!(dev_port_from_dev_url(Some("not a url")), DEFAULT_DEV_PORT);
-        assert_eq!(dev_port_from_dev_url(Some("http://localhost")), DEFAULT_DEV_PORT);
+        assert_eq!(
+            dev_port_from_dev_url(Some("http://localhost")),
+            DEFAULT_DEV_PORT
+        );
     }
 
     #[test]
@@ -298,7 +297,10 @@ mod tests {
 
     #[test]
     fn snapshot_is_none_when_both_candidates_useless() {
-        assert_eq!(resolve_snapshot(Some("about:blank"), None, 1420, None), None);
+        assert_eq!(
+            resolve_snapshot(Some("about:blank"), None, 1420, None),
+            None
+        );
         assert_eq!(
             resolve_snapshot(None, Some("about:blank"), 1420, None),
             None
@@ -320,12 +322,7 @@ mod tests {
         // → 必须靠平台规范 origin 兜底，否则永远回不去设置。
         let origin = prod_shell_origin();
         assert!(looks_like_local_baseline(origin, 1420));
-        let got = resolve_snapshot(
-            Some("http://127.0.0.1:5611/"),
-            None,
-            1420,
-            Some(origin),
-        );
+        let got = resolve_snapshot(Some("http://127.0.0.1:5611/"), None, 1420, Some(origin));
         assert_eq!(got.as_deref(), Some(origin.trim()));
     }
 

@@ -23,6 +23,7 @@
 //! 缺失是**合法降级**：客户端必须保留「配对成功但仍需登录」的旧行为，
 //! 绝不能因为免登录字段缺失就让配对整体失败 —— 那会把一个可选增强变成破坏性变更。
 
+use hd_protocol::payload::Capability;
 use hd_runner::ipc::redact_token;
 use serde::{Deserialize, Serialize};
 
@@ -151,14 +152,8 @@ struct PairRequestBody<'a> {
     kind: &'a str,
     platform: &'a str,
     app_version: &'a str,
-    capabilities: Vec<CapabilityInput<'a>>,
-}
-
-/// 能力申报项。
-#[derive(Debug, Serialize)]
-struct CapabilityInput<'a> {
-    name: &'a str,
-    version: &'a str,
+    /// 端侧能力清单（协议能力 + `plugin:tool:` 已装工具，见 [`pairing_capabilities`]）。
+    capabilities: Vec<Capability>,
 }
 
 /// 配对响应体（对齐服务端 `PairResult`）。
@@ -324,6 +319,10 @@ impl PairingClient {
     }
 
     /// 用配对码换设备令牌。
+    ///
+    /// 能力清单在函数内部由 [`hd_runner::capabilities::local_report`] 派生 ——
+    /// 那是「本机装了什么」的唯一事实源（协议能力 + `plugin:tool:` 已装工具），
+    /// 与 Runner `hello` 帧**同一个构造函数**，从根上杜绝两处口径漂移。
     pub async fn pair(
         &self,
         code: &str,
@@ -339,16 +338,14 @@ impl PairingClient {
             kind: "desktop",
             platform,
             app_version,
-            // 申报 `workspace.list`：桌面端已实现 fs.list（hd-core 的 ListDirsExecutor）。
-            // 少申报会让前端把本机空间置灰，多申报会让用户点了必然失败。
+            // 🔴 上报的是**全量**清单（永不增量）：解绑重配对会换新 device_id，
+            // 服务端旧投影必然丢失，只有全量上报能让它重建。
             //
-            // 🔴 能力名**必须**引用协议层唯一真相源，不许再手写字面量：本处与
-            // `hd-runner/src/capabilities.rs` 的 `hello`/`ping` 申报必须逐字一致，
-            // 两处各写一份字面量就是「申报了但派发不了」这类事故的直接来源。
-            capabilities: vec![CapabilityInput {
-                name: hd_protocol::capability::WORKSPACE_LIST,
-                version: "1",
-            }],
+            // 其中包含两类条目，必须**并存**：
+            // - 协议能力 `workspace.list`（原样保留，服务端 `hasFsListCapability`
+            //   只精确比对它，不加前缀 —— 给它加前缀会让目录列举能力静默失效）；
+            // - 已装工具 `plugin:tool:<name>`（服务端据此建安装投影）。
+            capabilities: hd_runner::capabilities::local_report(),
         };
 
         let resp = self
@@ -888,6 +885,64 @@ mod tests {
     fn base_url_trailing_slash_is_stripped() {
         let c = PairingClient::new("http://127.0.0.1:5611/");
         assert_eq!(c.base_url, "http://127.0.0.1:5611");
+    }
+
+    /// 🔴 P0-4：配对请求体必须同时携带「协议能力」与「已装工具」两类条目。
+    ///
+    /// 服务端只是投影：解绑重配对会换新 device_id，旧投影必然丢失，只有配对请求里
+    /// 带全量清单能重建。故这里钉死 JSON 形状，防止将来有人"顺手"把它简化回
+    /// 单条 `workspace.list`（那是本次事故的原始形态）。
+    #[test]
+    fn pair_request_body_carries_protocol_and_installed_tools() {
+        let caps = hd_runner::capabilities::local_report();
+        let body = PairRequestBody {
+            code: "123456",
+            name: "工作站",
+            kind: "desktop",
+            platform: "windows-amd64",
+            app_version: "0.1.0",
+            capabilities: caps,
+        };
+        let json = serde_json::to_value(&body).expect("配对请求体必须可序列化");
+        let arr = json["capabilities"]
+            .as_array()
+            .expect("capabilities 必须是数组");
+        let names: Vec<&str> = arr
+            .iter()
+            .map(|c| c["name"].as_str().unwrap_or_default())
+            .collect();
+
+        assert!(
+            names.contains(&hd_protocol::capability::WORKSPACE_LIST),
+            "协议能力 workspace.list 必须原样上报（服务端 hasFsListCapability 精确比对），实际 {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with(hd_runner::PLUGIN_TOOL_PREFIX)),
+            "必须含 plugin:tool: 前缀的已装工具条目，实际 {names:?}"
+        );
+        // 协议能力不得被加前缀（加了会让目录列举能力静默失效）
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with(hd_runner::PLUGIN_TOOL_PREFIX)
+                    && n.ends_with(hd_protocol::capability::WORKSPACE_LIST)),
+            "协议能力绝不能加 plugin: 前缀，实际 {names:?}"
+        );
+        // 去重：服务端 capabilities 表主键 (device_id, name)
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "清单不得有重名，实际 {names:?}");
+        // 版本留空（待 P2 制品版本），不得臆造
+        for c in arr.iter().filter(|c| {
+            c["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with(hd_runner::PLUGIN_TOOL_PREFIX))
+        }) {
+            assert_eq!(c["version"].as_str(), Some(""), "已装工具版本当前留空");
+        }
     }
 
     #[test]

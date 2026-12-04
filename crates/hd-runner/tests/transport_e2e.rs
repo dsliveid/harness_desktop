@@ -134,11 +134,23 @@ async fn ping_echoes_the_capabilities_hash_from_hello() {
         500,
     ));
     let (caps, caps_hash) = hd_runner::capabilities_snapshot(&router);
-    assert_eq!(caps.len(), 1, "应申报 workspace.list（工具名 fs.list）");
+    assert_eq!(
+        caps.len(),
+        2,
+        "应同时上报协议能力 workspace.list 与已装工具 plugin:tool:list_dir，实际 {caps:?}"
+    );
+    // 清单按 name 升序：`plugin:tool:list_dir` 排在 `workspace.list` 之前。
+    // 🔴 两类条目**并存**且互不干扰：已装工具条目的前缀是安装投影的来源，
+    //    协议能力条目被服务端 hasFsListCapability 精确比对，是派发判定的来源。
     assert_eq!(
         caps[0].name,
+        format!("{}list_dir", hd_runner::PLUGIN_TOOL_PREFIX),
+        "已装工具必须以 plugin:tool: 前缀上报，实际 {caps:?}"
+    );
+    assert_eq!(
+        caps[1].name,
         hd_protocol::capability::WORKSPACE_LIST,
-        "申报名必须是服务端词汇 workspace.list，不是工具名 fs.list"
+        "申报名必须是服务端词汇 workspace.list，不是工具名 list_dir"
     );
 
     let hello = HelloPayload {

@@ -12,17 +12,42 @@ hd-protocol = { path = "../hd-protocol" }
 hd-core = { path = "../hd-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "process"] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 安装器（P2）依赖：均为「已在依赖树内」的箱子，零新增传递依赖。
+# - ring：tokio-tungstenite 的 rustls 后端已经在用它（ed25519 验签）；
+# - sha2：rustls 的哈希后端（content_hash 校验）；
+# - hex：调试/线格式十六进制编解码。
+ring = "0.17"
+sha2 = "0.10"
+hex = "0.4"
+# zip：验签必须从制品包（pkg.zip）内取出 DIGESTS / SIGNATURE 两个文件（见 verify.rs
+# 「信任模型」注释）。只开 `deflate`（Go 侧 `archive/zip` 的 `Create` 默认就是 Deflate），
+# 关掉全部默认特性 —— aes/bzip2/zstd 这些解压后端本项目一个都不会遇到，白拉传递依赖。
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+# async_trait：`InstalledToolExecutor` 生产实现 `Executor` 必需（此前只在 dev-deps 里）。
+async-trait = "0.1"
+# 制品下载（B3）：`HttpArtifactSource` 的真实 HTTP 实现。
+#
+# 🔴 **不是新增第三方 HTTP 库**：同一个 `reqwest 0.12` 已经在本工作区的依赖树内
+# （`hd-host/Cargo.toml` 的配对链路就在用，features 为 rustls-tls），此处只是让
+# `hd-runner` 也声明它。之所以必须写在 `hd-runner` 而不是复用 `hd-host`：依赖方向是
+# `hd-host → hd-runner`，反过来引会成环。
+#
+# 用 `blocking`（而非 async）是因为 `ArtifactSource` 是同步 trait（见 source.rs 顶部
+# 「为什么是同步 trait」）；reqwest 的阻塞客户端自带后台 runtime，不污染调用方的执行器。
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "rustls-tls",
+] }
 
 [dev-dependencies]
 hd-testkit = { path = "../hd-testkit" }
-# 只在测试里手写假 Executor 需要它（生产代码从不 `impl Executor`，故不进依赖区）。
-async-trait = "0.1"
 # 目录列举单测需要真实临时目录树（`frames/fs_list.rs`）。
+# 安装器单测也复用 `tempfile` 造隔离的能力目录。
 tempfile = "3"
 
 # ## 为什么本 crate 现在**只有 lib，没有 [[bin]]**

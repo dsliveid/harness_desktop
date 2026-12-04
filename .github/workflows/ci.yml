@@ -58,8 +58,9 @@ jobs:
           shared-key: protocol-gate
 
       # 弱校验（无跨仓权限时的兜底）：
-      # fixtures 是 Go 侧序列化的镜像，本身不能手改。若本 PR 改动了 fixtures，
-      # 必须带上 protocol-sync 标签，表示「已同步更新 Go 侧并重新生成」。
+      # fixtures 是 Go 侧生成的镜像，本身不能手改。若本 PR 改动了 fixtures
+      # （协议 fixture 或制品签名 fixture），必须带上 protocol-sync 标签，
+      # 表示「已同步更新 Go 侧并重新生成」。
       # 这样既拦住了手改 fixture 的行为，又不强依赖跨仓访问。
       - name: 校验 fixtures 改动须有 protocol-sync 标签
         if: github.event_name == 'pull_request'
@@ -67,19 +68,28 @@ jobs:
         run: |
           set -euo pipefail
           base="origin/${{ github.base_ref }}"
+          # 受门禁保护的 fixture 目录（新增目录必须同步加到这里，否则形同虚设）：
+          #   crates/hd-protocol/fixtures/             — 设备协议 fixture
+          #   crates/hd-runner/tests/fixtures/artifact — 制品签名 fixture（跨端验签）
+          GUARDED="crates/hd-protocol/fixtures/ crates/hd-runner/tests/fixtures/artifact/"
           echo "对比基线：$base"
-          if git diff --quiet "$base"...HEAD -- crates/hd-protocol/fixtures/; then
+          # shellcheck disable=SC2086 # GUARDED 需要按空格拆成多个 pathspec
+          if git diff --quiet "$base"...HEAD -- $GUARDED; then
             echo "✅ fixtures 未改动，跳过标签校验"
           else
-            echo "⚠️ 本次 PR 改动了 crates/hd-protocol/fixtures/："
-            git diff --stat "$base"...HEAD -- crates/hd-protocol/fixtures/
+            echo "⚠️ 本次 PR 改动了受门禁保护的 fixtures："
+            # shellcheck disable=SC2086
+            git diff --stat "$base"...HEAD -- $GUARDED
             labels='${{ toJSON(github.event.pull_request.labels.*.name) }}'
             if echo "$labels" | grep -q 'protocol-sync'; then
               echo "✅ 已带 protocol-sync 标签，放行"
             else
               echo "❌ fixtures 是 Go 侧自动生成的镜像，禁止手改。"
-              echo "   正确做法：改 harness_go/internal/device/protocol.go 后，"
-              echo "   在 harness_go 跑 scripts/gen-protocol-fixtures.ps1 重新生成，"
+              echo "   正确做法："
+              echo "     协议 fixture：改 harness_go/internal/device/protocol.go 后，"
+              echo "       跑 harness_go/scripts/gen-protocol-fixtures.ps1 重新生成；"
+              echo "     制品 fixture：改 internal/market 或端侧验签语义后，"
+              echo "       跑 harness_go/scripts/gen-artifact-fixture.ps1 重新生成；"
               echo "   再为本 PR 打上 protocol-sync 标签。"
               exit 1
             fi
@@ -101,16 +111,30 @@ jobs:
           cd ../harness_go
           echo "重新生成协议 fixture"
           go run scripts/gen-fixtures.go -out ../harness_desktop/crates/hd-protocol/fixtures
+          echo "重新生成制品签名 fixture"
+          go run scripts/gen-artifact-fixture.go -out ../harness_desktop/crates/hd-runner/tests/fixtures/artifact
           cd ../harness_desktop
           if git diff --exit-code -- crates/hd-protocol/fixtures/; then
-            echo "✅ fixture 与服务端当前实现一致"
+            echo "✅ 协议 fixture 与服务端当前实现一致"
           else
             echo "❌ 服务端协议变了但 fixture 没重新生成并提交"
+            exit 1
+          fi
+          if git diff --exit-code -- crates/hd-runner/tests/fixtures/artifact/; then
+            echo "✅ 制品签名 fixture 与服务端当前实现一致"
+          else
+            echo "❌ 服务端签名语义/包格式变了但制品 fixture 没重新生成并提交"
+            echo "   （这会让端侧验签静默漂移，详见 R1 缺陷）"
             exit 1
           fi
 
       - name: 协议 golden fixture 测试
         run: cargo test -p hd-protocol --locked
+
+      # 制品跨端验签门禁：直接消费 Go 侧 market 真实产出的 pkg.zip。
+      # 与上面的协议 fixture 测试互补 —— 那个防「帧结构漂移」，这个防「签名载荷漂移」。
+      - name: 制品跨端验签门禁
+        run: cargo test -p hd-runner --test artifact_cross_lang --locked
 
   # ---------------------------------------------------------------- 门禁 2
   lint:

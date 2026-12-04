@@ -324,23 +324,69 @@ impl TokenVault for MemoryVault {
 
 /// 真实实现：OS 密钥链（Windows Credential Manager / macOS Keychain）。
 #[cfg(any(windows, target_os = "macos"))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct KeyringVault {
-    service: &'static str,
-    user: &'static str,
+    /// 服务名（命名空间）。用 `String` 而非 `&'static str`，是为了让
+    /// [`KeyringVault::new_with_service`] 能接受运行时决定的名字（Agent 隔离用）。
+    ///
+    /// 生产路径仍由 [`KeyringVault::new`] 传常量 [`KEYRING_SERVICE`]，行为不变。
+    service: String,
+    /// 条目名（同样允许运行时指定）。
+    user: String,
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl Default for KeyringVault {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 impl KeyringVault {
     pub fn new() -> Self {
         Self {
-            service: KEYRING_SERVICE,
-            user: KEYRING_USER,
+            service: KEYRING_SERVICE.to_string(),
+            user: KEYRING_USER.to_string(),
         }
     }
 
+    /// 自定义命名空间（**Agent / CI 隔离**专用）。
+    ///
+    /// ## 为什么必须有这条构造路径（本模块最高风险项）
+    ///
+    /// 生产条目的 service/user 是常量：Agent 用 `hd-cli` 自测时若走 `default_vault()`，
+    /// 一次 `unpair`（`clear()`）就会把**用户正在用的桌面端**从凭据管理器里删掉，
+    /// 表现为「用户那边突然掉线、需要重新配对」。同时这也让任何 CI 跑不了
+    /// 涉及凭据的用例（会把真实条目覆盖）。
+    ///
+    /// 给出独立命名空间后，`hd-cli` 的读写**物理上落在别的条目**，
+    /// 用户条目字节不变。
+    ///
+    /// 🔴 生产路径**继续**用 [`KeyringVault::new`] / [`default_vault`]，不要改。
+    #[must_use]
+    pub fn new_with_service(service: impl Into<String>, user: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+            user: user.into(),
+        }
+    }
+
+    /// 本实例使用的服务名（仅用于日志与测试断言，**不含任何秘密**）。
+    #[must_use]
+    pub fn service_name(&self) -> &str {
+        &self.service
+    }
+
+    /// 本实例使用的条目名（仅用于日志与测试断言，**不含任何秘密**）。
+    #[must_use]
+    pub fn user_name(&self) -> &str {
+        &self.user
+    }
+
     fn entry(&self) -> Result<keyring::Entry, VaultError> {
-        keyring::Entry::new(self.service, self.user).map_err(|e| VaultError::Backend(e.to_string()))
+        keyring::Entry::new(&self.service, &self.user)
+            .map_err(|e| VaultError::Backend(e.to_string()))
     }
 }
 
@@ -395,6 +441,12 @@ impl KeyringUserVault {
 
     fn entry(&self) -> Result<keyring::Entry, VaultError> {
         keyring::Entry::new(self.service, self.user).map_err(|e| VaultError::Backend(e.to_string()))
+    }
+
+    /// 本实例使用的条目名（仅用于测试断言与排障，**不含任何秘密**）。
+    #[must_use]
+    pub fn entry_name(&self) -> &str {
+        self.user
     }
 }
 
@@ -624,10 +676,7 @@ mod tests {
         let v = MemoryUserVault::new();
         v.set_user_token(&user_token("hgt_abcdef123456"))
             .expect("写入应成功");
-        let got = v
-            .get_user_token()
-            .expect("读取应成功")
-            .expect("应已登录");
+        let got = v.get_user_token().expect("读取应成功").expect("应已登录");
         assert_eq!(got.expose(), "hgt_abcdef123456");
         assert_eq!(got.len(), 16);
         assert!(!v.is_empty());
@@ -670,7 +719,8 @@ mod tests {
     #[test]
     fn user_vault_debug_never_leaks_plaintext() {
         let v = MemoryUserVault::new();
-        v.set_user_token(&user_token("hgt_leaky_candidate")).unwrap();
+        v.set_user_token(&user_token("hgt_leaky_candidate"))
+            .unwrap();
         let dbg = format!("{v:?}");
         assert!(!dbg.contains("leaky_candidate"), "vault Debug 泄露：{dbg}");
         assert!(dbg.contains("<masked>"), "应显式标注打码：{dbg}");
@@ -687,9 +737,52 @@ mod tests {
         users.clear_user_token().unwrap();
 
         // 登出后设备仍是已配对状态 —— 这正是「登出保留绑定」的实现证据。
-        assert!(
-            devices.get().unwrap().is_some(),
-            "登出不应清掉设备令牌"
+        assert!(devices.get().unwrap().is_some(), "登出不应清掉设备令牌");
+    }
+
+    /// 🔴 P1-3 最高风险项的回归：`new_with_service` 必须落在**与生产不同的**命名空间。
+    ///
+    /// 为什么这条测试值得存在：Agent 用 `hd-cli` 自测时若误走生产命名空间，
+    /// 一次 `clear()` 就删掉用户正在用的凭据条目（表现为 GUI 突然掉线）。
+    /// 断言 `service/user` 字符串而非真实密钥链读写，是为了让它在任何 CI 上都能跑
+    /// （不碰 Windows 凭据管理器）。
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn cli_namespace_is_distinct_from_production() {
+        let prod = KeyringVault::new();
+        let cli = KeyringVault::new_with_service("harness_desktop_cli", "device_token");
+
+        assert_eq!(prod.service_name(), KEYRING_SERVICE);
+        assert_eq!(prod.user_name(), KEYRING_USER);
+        assert_eq!(cli.service_name(), "harness_desktop_cli");
+        assert_eq!(cli.user_name(), "device_token");
+
+        // 第一判据：service 不同 ⇒ 在凭据管理器里是**两条独立记录**。
+        assert_ne!(
+            prod.service_name(),
+            cli.service_name(),
+            "CLI 命名空间必须与生产物理分离，否则会删掉用户真实凭据"
         );
+    }
+
+    /// `default_vault()` 的生产语义不得被 `new_with_service` 的引入改变。
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn default_vault_still_uses_production_namespace() {
+        // `PlatformVault` 就是 `KeyringVault`：直接构造一次比对常量即可。
+        assert_eq!(PlatformVault::new().service_name(), KEYRING_SERVICE);
+        assert_eq!(PlatformVault::new().user_name(), KEYRING_USER);
+        // `default_vault()` 返回 trait object，无法直接读字段；这里断言其**可构造**
+        // 且 `MemoryVault` 路径不受影响（真正的字段等价由上面的 `new()` 覆盖）。
+        let _ = default_vault();
+    }
+
+    /// 用户令牌条目名与设备令牌**保持分离**（不得因为本次改造被顺手合并）。
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn user_token_entry_stays_separate_from_device_token() {
+        assert_ne!(KEYRING_USER, KEYRING_USER_SESSION);
+        let pv = PlatformUserVault::new();
+        assert_eq!(pv.entry_name(), KEYRING_USER_SESSION);
     }
 }

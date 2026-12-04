@@ -29,23 +29,50 @@ use crate::router::Router;
 
 /// 对外申报的工具白名单。
 ///
-/// 🔴 只列「服务端物理上做不到、且暴露出去无副作用」的工具：
-/// - `fs.list`：列举白名单内的子目录（只读目录名、不读文件内容、跳过软链），
+/// 🔴 只列「服务端物理上做不到、且暴露出去无副作用」的工具。全部为**只读**：
+/// - `list_dir`：列举白名单内的子目录（只读目录名、不读文件内容、跳过软链），
 ///   是工作区目录选择的必要能力。服务端本身跑在服务器上，看不到用户机器的目录，
 ///   故必须由端侧提供。
+/// - `read_file` / `file_outline`：读取并回传工作区文件内容（含脱敏闸门 + 大小上限）。
+///   这是「Agent 读桌面端真实文件」的核心能力，服务端看不到用户机器上的文件。
+/// - `glob` / `grep`：在工作区内按模式/正则检索（跳过二进制与构建产物）。
+///   它们只回相对路径与命中行，不整文件外传。
 ///
-/// 未列入的工具（如将来可能出现的 `fs.read` / `process`）**不会**出现在能力清单里：
-/// 对外通报即等于向服务端与日志暴露本机可执行面，需要单独评审后再加。
+/// 🔴 **写类工具（`write_file` / `edit_file`）刻意不在此列**：端侧尚未实现，
+/// 且写能力对外通报等于宣布「本机可被服务端改写文件」，需要单独评审后再加。
+///
+/// 未列入的工具（如将来可能出现的 `process`）**不会**出现在能力清单里：
+/// 对外通报即等于向服务端与日志暴露本机可执行面。
 ///
 /// ## 两个条件必须同时满足（白名单 × 映射表）
 ///
-/// 这里用**工具名**（`fs.list`）过滤，输出的 `name` 用**能力名**（`workspace.list`），
-/// 后者由 [`hd_protocol::capability::capability_for_tool`] 派生 —— 「能力申报的唯一
+/// 这里用**服务端工具名**（`list_dir` / `read_file` …，逐字对齐
+/// `harness_go/internal/plugins/fs/manifest.json` 的 `tools[].name`）过滤，
+/// 输出的 `name` 用**能力名**（`workspace.list` / `workspace.read`），后者由
+/// [`hd_protocol::capability::capability_for_tool`] 派生 —— 「能力申报的唯一
 /// 真相源」在协议层，`pairing.rs` 的配对申报与本文件共用同一份映射。
+///
 /// 两道条件缺一不可：
 /// - 只在本白名单、不在映射表 → 无法得出对外能力名 → 跳过（防自造词汇）；
 /// - 只在映射表、不在本白名单 → 不申报（保留既有「显式加一行」的评审语义）。
-const EXPOSED_TOOLS: &[&str] = &["fs.list"];
+///
+/// 🔴 **显式是刻意的**：不要改成通配/派生来「省一行」，那样新工具会未经评审
+/// 就自动对外通报。
+const EXPOSED_TOOLS: &[&str] = &["list_dir", "read_file", "file_outline", "glob", "grep"];
+
+/// 🔴 内置工具名清单（**唯一真源派生**，供安装器拒绝「同名覆盖」使用）。
+///
+/// 为什么要暴露这个函数而不是让安装器自己写一份名单：
+/// 名单一旦有第二份，必然漂移 —— 表现为「某个内置工具被制品静默替换」而没有任何
+/// 测试能发现（因为被替换前后 `tool_names()` 完全一样）。
+///
+/// 本函数只是把 [`EXPOSED_TOOLS`] 转成切片，**不新增任何字面量**。
+/// 它与 `cli::build_tool_router` 的真实注册集是否一致，由
+/// `builtin_tool_names_match_build_tool_router` 这条单测守护（漂移即测试红）。
+#[must_use]
+pub fn builtin_tool_names() -> &'static [&'static str] {
+    EXPOSED_TOOLS
+}
 
 /// 所有对外能力的版本号。
 ///
@@ -58,6 +85,27 @@ const CAPABILITY_VERSION: &str = "1.0";
 /// 服务端只做「字符串是否相等」的比较，前缀不参与语义，但能避免把 16 位 hex
 /// 误读成 `sha256:` 截断值。
 const HASH_PREFIX: &str = "fnv1a64:";
+
+/// 「已装工具」条目的名字前缀（服务端命名空间：`plugin:tool:<name>`）。
+///
+/// 与「协议能力」（`workspace.list`）**并存**上报，二者语义不同：
+/// - 协议能力：这台设备**能干什么**（服务端据此决定可否派发，`hasFsListCapability`
+///   只精确比对 `workspace.list` / 旧名 `fs.list`，**不带前缀通配**）；
+/// - 已装工具：这台设备**装了什么**（服务端据此建安装投影，解绑重配对后靠它重建）。
+///
+/// 🔴 口径与 `harness_go/internal/service/device_service.go` 的命名空间注释一致：
+/// `plugin:tool:<name>` / `plugin:mcp:<server>` / `plugin:skill:<name>`。
+/// 绝不能给协议能力加前缀（会导致 `hasFsListCapability` 静默失效）。
+pub const PLUGIN_TOOL_PREFIX: &str = "plugin:tool:";
+
+/// 已装工具条目的版本号。
+///
+/// 端侧当前没有制品版本信息（制品由 P2 安装器引入，带 `content_hash`/`version`）。
+/// 按交接书要求**留空串**而不是臆造 `"1.0"` —— 空串在上报语义里明确是「未知」，
+/// 而假版本号会被服务端当成「版本落后/领先」参与 P4 的版本比对，制造假差量。
+///
+/// TODO(P2)：制品安装器落地后，改为从安装记录读取真实制品版本。
+const INSTALLED_TOOL_VERSION: &str = "";
 
 /// 从 Router 已注册工具派生能力清单。
 ///
@@ -91,6 +139,77 @@ pub fn capabilities_of(router: &Router) -> Vec<Capability> {
     caps
 }
 
+/// 从 Router 已注册工具派生「已装工具」清单（`plugin:tool:<name>`）。
+///
+/// ## 为什么必须有这一份（与 [`capabilities_of`] 正交）
+///
+/// 服务端只是**投影**，客户端本地才是真源。解绑后重新配对会分配**新 device_id**，
+/// 服务端旧投影必然丢失 —— 重建的唯一路径就是客户端在配对请求里带上全量清单。
+/// 因此这里**永远输出全量**，绝不输出增量。
+///
+/// ## 与 `capabilities_of` 的三点不同
+///
+/// 1. **不受 [`EXPOSED_TOOLS`] 白名单约束**：白名单管的是「对外通报能干什么」
+///    （暴露攻击面的风险），而安装清单是「本机装了什么」，服务端需要完整投影才能
+///    判断该设备缺哪些制品。若复用白名单，未入白名单的已装工具会在服务端投影里消失。
+/// 2. **不经 `capability_for_tool` 映射**：名字直接用端侧真实工具名并加
+///    [`PLUGIN_TOOL_PREFIX`] 前缀，服务端按前缀分桶（`plugin:tool:` / `plugin:mcp:` /
+///    `plugin:skill:`），永远不会与协议能力词汇表相撞。
+/// 3. **产出仍是 [`Capability`]**：服务端 `PairRequest.Capabilities` 与
+///    `HelloPayload.capabilities` 都是 `[]model.Capability`，复用同一结构体避免
+///    协议侧再引入第二种形状。
+///
+/// 输出按 `name` 升序并**去重**：服务端 `capabilities` 表主键是 `(device_id, name)`，
+/// 同名重复插入会失败，故去重是契约要求而非优化。
+pub fn installed_tools_of(router: &Router) -> Vec<Capability> {
+    let mut caps: Vec<Capability> = router
+        .tool_names()
+        .into_iter()
+        .map(|tool| Capability {
+            device_id: String::new(),
+            name: format!("{PLUGIN_TOOL_PREFIX}{tool}"),
+            // TODO(P2)：制品版本引入后从安装记录读取；当前留空表示「未知」。
+            version: INSTALLED_TOOL_VERSION.to_string(),
+            updated_at: 0,
+        })
+        .collect();
+    caps.sort_by(|a, b| a.name.cmp(&b.name));
+    caps.dedup_by(|a, b| a.name == b.name);
+    caps
+}
+
+/// 端侧上报给服务端的能力清单 = **协议能力 + 已装工具**（合并去重）。
+///
+/// 🔴 配对请求与 `hello` 帧**必须**都从这里取，这是「两处口径不漂移」的唯一保证：
+/// 交接书要求「hello 的 capabilities 与配对清单同源，可用同一构造函数覆盖」，
+/// 故两边只允许调用本函数，禁止各自拼装。
+///
+/// 合并后统一按 `name` 升序、按 `name` 去重 —— 两类条目因前缀不同天然不冲突
+/// （`workspace.list` vs `plugin:tool:fs.list`），去重只防极端重叠。
+pub fn reportable_capabilities(router: &Router) -> Vec<Capability> {
+    let mut caps = capabilities_of(router);
+    caps.extend(installed_tools_of(router));
+    caps.sort_by(|a, b| a.name.cmp(&b.name));
+    caps.dedup_by(|a, b| a.name == b.name);
+    caps
+}
+
+/// 用**标准内置工具表**（[`crate::cli::build_tool_router`]，即 Runner 真正注册的那一份）
+/// 派生本次要上报的全量清单。
+///
+/// ## 存在的理由
+///
+/// 配对发生在 Runner 拉起**之前**（`hd-host::commands::start_pairing_real`），此时
+/// 宿主手里没有运行中的 Router 实例。若为配对另写一份工具名列表，就会与 Runner 的
+/// 真实注册表分叉 —— 交接书明确禁止硬编码，要求「从 `Router::tool_names()` 派生」。
+/// 故这里复用**唯一的注册入口**构造一个 Router 再派生：工具集与运行态天然一致。
+///
+/// `roots` 传空即可：它只影响 `Policy` 的执行白名单（fail-closed），
+/// **不影响** `tool_names()` —— 上报的是「装了什么」，不是「现在能访问哪里」。
+pub fn local_report() -> Vec<Capability> {
+    reportable_capabilities(&crate::cli::build_tool_router(Vec::new()))
+}
+
 /// 计算能力清单摘要，形如 `fnv1a64:1a2b3c4d5e6f7788`。
 ///
 /// 不变式（均有单测钉死）：
@@ -120,8 +239,12 @@ pub fn capabilities_hash(caps: &[Capability]) -> String {
 }
 
 /// 由 Router 一步算出清单与摘要（`hello` / `ping` 都从这里取，保证两者恒等）。
+///
+/// 🔴 清单是 [`reportable_capabilities`]（协议能力 **+** `plugin:tool:` 已装工具），
+/// 不是只有协议能力：服务端只是投影，重配对换了 device_id 后只能靠这份全量清单重建。
+/// 摘要也随之覆盖已装工具 —— 装/卸一个工具即改变 hash，服务端据此触发重拉。
 pub fn snapshot(router: &Router) -> (Vec<Capability>, String) {
-    let caps = capabilities_of(router);
+    let caps = reportable_capabilities(router);
     let hash = capabilities_hash(&caps);
     (caps, hash)
 }
@@ -187,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn fs_list_is_reported_when_registered() {
+    fn list_dir_is_reported_when_registered() {
         // 用真实 ListDirsExecutor：它就是 cli.rs 里注册的那个，名字必须一致。
         let policy = Arc::new(Policy::new(Vec::new(), Vec::new()));
         let mut router = empty_router();
@@ -202,7 +325,7 @@ mod tests {
         assert_eq!(
             caps[0].name,
             hd_protocol::capability::WORKSPACE_LIST,
-            "工具名 fs.list 必须申报为服务端能力词汇 workspace.list"
+            "工具名 list_dir 必须申报为服务端能力词汇 workspace.list"
         );
         assert_eq!(caps[0].version, CAPABILITY_VERSION);
         assert!(caps[0].device_id.is_empty(), "端侧上报不带 device_id");
@@ -215,11 +338,11 @@ mod tests {
     }
 
     /// 🔴 关键回归：能力集必须来自 Router，而不是硬编码数组。
-    ///   注册一个非白名单工具 → 清单不变；再注册 fs.list → 清单出现。
+    ///   注册一个非白名单工具 → 清单不变；再注册 list_dir → 清单出现。
     #[test]
     fn capabilities_are_derived_from_router_not_hardcoded() {
         let mut router = empty_router();
-        // 未注册任何工具时，即便白名单里有 fs.list，也不应凭空申报
+        // 未注册任何工具时，即便白名单里有 list_dir，也不应凭空申报
         assert!(capabilities_of(&router).is_empty());
 
         // 注册一个白名单外的工具：不申报
@@ -229,14 +352,14 @@ mod tests {
             "白名单外工具不得对外通报"
         );
 
-        // 注册 fs.list：立即出现在清单里（无需改本模块任何常量）
-        router.register(NamedTool("fs.list"));
+        // 注册 list_dir：立即出现在清单里（无需改本模块任何常量）
+        router.register(NamedTool("list_dir"));
         let caps = capabilities_of(&router);
         assert_eq!(caps.len(), 1);
         assert_eq!(
             caps[0].name,
             hd_protocol::capability::WORKSPACE_LIST,
-            "申报名必须是服务端词汇 workspace.list，不是工具名 fs.list"
+            "申报名必须是服务端词汇 workspace.list，不是工具名 list_dir"
         );
     }
 
@@ -294,9 +417,124 @@ mod tests {
     #[test]
     fn snapshot_returns_consistent_pair() {
         let mut router = empty_router();
-        router.register(NamedTool("fs.list"));
+        router.register(NamedTool("list_dir"));
         let (caps, hash) = snapshot(&router);
-        assert_eq!(caps, capabilities_of(&router));
+        // 🔴 snapshot 是「上报用」清单 = 协议能力 + 已装工具（两类并存）
+        assert_eq!(caps, reportable_capabilities(&router));
         assert_eq!(hash, capabilities_hash(&caps));
+        // 协议能力仍在（且未被加前缀）：服务端 hasFsListCapability 精确比对它
+        assert!(
+            caps.iter()
+                .any(|c| c.name == hd_protocol::capability::WORKSPACE_LIST),
+            "协议能力不得被已装工具挤出清单"
+        );
+    }
+
+    /* ===== 已装工具清单（plugin:tool:）与配对/hello 同源 ===== */
+
+    /// ① 配对/hello 上报清单里 `plugin:tool:` 条目与协议能力**并存**且互不干扰。
+    #[test]
+    fn report_contains_plugin_tool_entries_alongside_protocol_capability() {
+        let mut router = empty_router();
+        router.register(NamedTool("list_dir"));
+        let caps = reportable_capabilities(&router);
+
+        // 协议能力：原样保留，绝不加前缀（否则服务端 hasFsListCapability 静默失效）
+        let proto: Vec<&str> = caps
+            .iter()
+            .map(|c| c.name.as_str())
+            .filter(|n| !n.starts_with(PLUGIN_TOOL_PREFIX))
+            .collect();
+        assert_eq!(
+            proto,
+            vec![hd_protocol::capability::WORKSPACE_LIST],
+            "协议能力必须存在且不加前缀"
+        );
+
+        // 已装工具：带 plugin:tool: 前缀，名取自 Router 的真实工具名
+        assert!(
+            caps.iter()
+                .any(|c| c.name == format!("{PLUGIN_TOOL_PREFIX}list_dir")),
+            "应上报 plugin:tool:list_dir，实际 {caps:?}"
+        );
+        // 版本留空（待 P2 制品版本），不得臆造
+        let tool = caps
+            .iter()
+            .find(|c| c.name == format!("{PLUGIN_TOOL_PREFIX}list_dir"))
+            .expect("已装工具条目应存在");
+        assert_eq!(tool.version, "", "版本未知时必须是空串，不得臆造版本号");
+        assert!(tool.device_id.is_empty(), "端侧上报不带 device_id");
+        assert_eq!(tool.updated_at, 0);
+    }
+
+    /// 白名单外工具：**协议能力不申报**，但**已装清单必须含它**（服务端需要完整投影）。
+    #[test]
+    fn installed_tools_are_not_filtered_by_exposed_whitelist() {
+        let mut router = empty_router();
+        router.register(NamedTool("process"));
+        assert!(
+            capabilities_of(&router).is_empty(),
+            "白名单外工具不得作为协议能力通报"
+        );
+        assert_eq!(
+            installed_tools_of(&router)
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plugin:tool:process"],
+            "已装清单不受协议白名单约束（服务端投影需要全量）"
+        );
+    }
+
+    /// ② 清单去重：服务端 `capabilities` 表主键 `(device_id, name)`，重名插入会失败。
+    #[test]
+    fn report_is_deduplicated_by_name() {
+        let mut router = empty_router();
+        router.register(NamedTool("list_dir"));
+        let caps = reportable_capabilities(&router);
+
+        let mut names: Vec<&str> = caps.iter().map(|c| c.name.as_str()).collect();
+        let before = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(before, names.len(), "清单内 name 必须唯一，实际 {caps:?}");
+
+        // 重复调用也稳定（同一 Router 两次派生结果一致，不会累积）
+        assert_eq!(caps, reportable_capabilities(&router));
+    }
+
+    /// ③ hello（`snapshot`）与配对（`local_report`）同源：同一 Router 派生结果逐项相等。
+    #[test]
+    fn hello_and_pair_report_share_the_same_source() {
+        // 被测 router 必须与生产同源：直接用 build_tool_router（唯一注册入口），
+        // 而不是手搭一个只注册部分 executor 的路由表 —— 后者在工具集变化后会假红。
+        let router = crate::cli::build_tool_router(Vec::new());
+
+        let (hello_caps, hello_hash) = snapshot(&router);
+        // 配对侧走 local_report()，它内部用同一 build_tool_router() 构造 Router，
+        // 因此两者的工具集必须逐项一致（顺序也一致：均按 name 升序）。
+        let pair_caps = local_report();
+        let router_caps = reportable_capabilities(&crate::cli::build_tool_router(Vec::new()));
+        assert_eq!(
+            pair_caps, router_caps,
+            "local_report 必须等价于对标准工具表的 reportable_capabilities"
+        );
+        assert_eq!(
+            hello_caps.iter().map(|c| &c.name).collect::<Vec<_>>(),
+            router_caps.iter().map(|c| &c.name).collect::<Vec<_>>(),
+            "hello 与配对清单必须同源同序"
+        );
+        assert_eq!(hello_hash, capabilities_hash(&pair_caps));
+    }
+
+    /// 装/卸一个工具必须改变上报摘要 —— 否则服务端无法感知变更、不会重拉。
+    #[test]
+    fn installed_tools_change_the_reported_hash() {
+        let mut router = empty_router();
+        router.register(NamedTool("list_dir"));
+        let (_, before) = snapshot(&router);
+        router.register(NamedTool("process"));
+        let (_, after) = snapshot(&router);
+        assert_ne!(before, after, "新增已装工具必须改变摘要");
     }
 }

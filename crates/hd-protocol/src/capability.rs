@@ -21,10 +21,15 @@
 
 /// 工作区目录列举能力。
 ///
-/// 对应端侧工具 `fs.list`（`hd_core::ListDirsExecutor`）：只读列举白名单内的子目录
+/// 对应端侧工具 `list_dir`（`hd_core::ListDirsExecutor`）：只读列举白名单内的子目录
 /// （只读目录名、不读文件内容、跳过软链）。服务端本身跑在服务器上，看不到用户机器
 /// 的目录，故必须由端侧提供。
 pub const WORKSPACE_LIST: &str = "workspace.list";
+
+/// 工作区文件读取能力（`read_file` / `file_outline` 共用）。
+///
+/// 逐字对齐 `harness_go/pkg/toolapi/spec.go:95` 的 `CapWorkspaceRead = "workspace.read"`。
+pub const WORKSPACE_READ: &str = "workspace.read";
 
 /// 本地工具名 → 对外申报的能力名。
 ///
@@ -32,12 +37,18 @@ pub const WORKSPACE_LIST: &str = "workspace.list";
 /// 必须在这里显式加一行（并在 `hd-runner/src/capabilities.rs` 的 `EXPOSED_TOOLS`
 /// 里同步），比「忘了申报」更容易在评审里被看见。
 ///
-/// 目前只映射 `fs.list`：
-/// - 工具名与方法名刻意不同（`fs.list` vs `workspace.list`）是历史契约 ——
-///   服务端的能力词汇表用 `workspace.*` 命名空间，端侧工具名用 `fs.*` 命名空间。
+/// 🔴 键是**服务端工具名**（`list_dir` / `read_file` / `glob` / `grep` / `file_outline`），
+/// 逐字对齐 `harness_go/internal/plugins/fs/manifest.json` 的 `tools[].name`。
+/// 历史上这里写的是 `fs.list`（已废弃离线名），现已全部改名到服务端词汇，
+/// **不得**保留任何旧名别名。
 pub fn capability_for_tool(tool: &str) -> Option<&'static str> {
     match tool {
-        "fs.list" => Some(WORKSPACE_LIST),
+        "list_dir" => Some(WORKSPACE_LIST),
+        // 端侧把整个文件原文回传给模型 → 语义上就是 workspace.read
+        "read_file" | "file_outline" => Some(WORKSPACE_READ),
+        // glob / grep 只返回路径与命中行，不整文件外传，且服务端词汇表没有
+        // workspace.search 这类常量（禁止自造），故不申报协议能力 ——
+        // 它们仍会出现在 plugin:tool: 已装清单里（服务端据此投影安装态）。
         _ => None,
     }
 }
@@ -47,13 +58,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fs_list_maps_to_workspace_list() {
-        assert_eq!(capability_for_tool("fs.list"), Some(WORKSPACE_LIST));
+    fn list_dir_maps_to_workspace_list() {
+        assert_eq!(capability_for_tool("list_dir"), Some(WORKSPACE_LIST));
+    }
+
+    #[test]
+    fn read_file_and_outline_map_to_workspace_read() {
+        assert_eq!(capability_for_tool("read_file"), Some(WORKSPACE_READ));
+        assert_eq!(capability_for_tool("file_outline"), Some(WORKSPACE_READ));
+        assert_eq!(WORKSPACE_READ, "workspace.read");
     }
 
     #[test]
     fn unknown_tool_is_not_reported() {
         // 表外工具一律不申报（白名单语义），不得退化成「原样返回工具名」
+        assert_eq!(capability_for_tool("fs.list"), None, "旧名不得被兼容");
         assert_eq!(capability_for_tool("fs.read"), None);
         assert_eq!(capability_for_tool("process"), None);
         assert_eq!(capability_for_tool(""), None);
@@ -68,6 +87,6 @@ mod tests {
     /// 能力名与方法名是两个命名空间，**不得**被「顺手统一」。
     #[test]
     fn capability_name_differs_from_tool_name() {
-        assert_ne!(capability_for_tool("fs.list"), Some("fs.list"));
+        assert_ne!(capability_for_tool("list_dir"), Some("list_dir"));
     }
 }
