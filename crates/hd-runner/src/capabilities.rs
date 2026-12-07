@@ -58,7 +58,18 @@ use crate::router::Router;
 ///
 /// 🔴 **显式是刻意的**：不要改成通配/派生来「省一行」，那样新工具会未经评审
 /// 就自动对外通报。
-const EXPOSED_TOOLS: &[&str] = &["list_dir", "read_file", "file_outline", "glob", "grep"];
+const EXPOSED_TOOLS: &[&str] = &[
+    "list_dir",
+    "read_file",
+    "file_outline",
+    "glob",
+    "grep",
+    // 写入面（P1）：两个工具都申报 `workspace.write`；
+    // 一旦此处漏加，服务端 `toolview.go` 的已装清单就查不到它们，
+    // 客户端空间对话里**看不到**这两个工具（代码全绿但功能不可见）。
+    "write_file",
+    "edit_file",
+];
 
 /// 🔴 内置工具名清单（**唯一真源派生**，供安装器拒绝「同名覆盖」使用）。
 ///

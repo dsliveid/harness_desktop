@@ -869,7 +869,20 @@ pub fn build_router_with_installed_tools(
     roots: Vec<PathBuf>,
     cap_dir: &Path,
 ) -> (crate::router::Router, usize) {
-    let mut router = crate::cli::build_tool_router(roots);
+    build_router_with_installed_tools_and_base(roots, cap_dir, None)
+}
+
+/// 同上，额外指定「递归检索工具的默认起点」（阶段 C，2026-12）。
+///
+/// 保留旧签名而不是加参数的理由与 [`crate::cli::build_tool_router_with_base`] 相同：
+/// 既有调用点（含 `reload_policy` 之外的多处宿主装配与单测）默认就是「不设 base」。
+/// `reload_policy` 是新字段的唯一消费者 —— 宿主不传即维持旧行为。
+pub fn build_router_with_installed_tools_and_base(
+    roots: Vec<PathBuf>,
+    cap_dir: &Path,
+    base: Option<PathBuf>,
+) -> (crate::router::Router, usize) {
+    let mut router = crate::cli::build_tool_router_with_base(roots, base);
     match InstallerStore::open(cap_dir) {
         Ok(store) => {
             let records = store.records();

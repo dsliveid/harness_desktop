@@ -1044,7 +1044,7 @@ fn installed_tool_cannot_shadow_builtin_in_production_assembly() {
 
     // 行为侧证据：read_file 仍由内置实现处理（路径闸门生效 → fs.path_denied），
     // 而不是被替换成执行那个 shell 脚本。
-    let mut router = router;
+    let router = router;
     let abs = std::env::current_dir().expect("cwd");
     let payload = hd_protocol::payload::TaskDispatchPayload {
         run_id: "run-1".into(),
@@ -1060,6 +1060,7 @@ fn installed_tool_cannot_shadow_builtin_in_production_assembly() {
                 + 5_000
         },
         attempt: 1,
+        workspace_root: String::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

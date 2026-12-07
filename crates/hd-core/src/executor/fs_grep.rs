@@ -27,7 +27,7 @@ use regex::{Regex, RegexBuilder};
 
 use crate::executor::fs_glob::compile_pattern;
 use crate::executor::fs_util;
-use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
+use crate::executor::{DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
 use crate::security::guard::Policy;
 
 /// 默认命中条数上限。逐字对齐服务端 `fs.go:51` 的 `defaultGrepHits = 100`。
@@ -212,6 +212,17 @@ impl Executor for GrepExecutor {
         // 起点走三闸（executor 可能被单独装配，安全判定不依赖 Guarded 的约定）
         let base = fs_util::resolve_base(&self.policy, args.base.as_deref())?;
         let shown = fs_util::shown(&base);
+
+        // 🔴 递归扫描护栏（2026-12，与 fs_glob 同口径）：**未显式指定 path** 且基准退化成
+        // 文件系统根层级时，grep 会从盘符根逐文件读内容 —— 比 glob 更贵，且必然跑满时限
+        // 被掐成 `timeout: 执行超时`。当场返回可行动错误（指定起始目录）。
+        // 显式传了 path 的行为完全不变（尊重用户的明确指令）。
+        if args.base.is_none() && fs_util::is_fs_root_level(&base) {
+            return Err(ExecError::PathDenied {
+                path: shown.to_string_lossy().into_owned(),
+                reason: DenyReason::RecursiveTooBroad,
+            });
+        }
 
         let mut hits: Vec<String> = Vec::new();
         let mut scanned = 0usize;
@@ -606,5 +617,88 @@ mod tests {
             .expect("grep");
         assert_eq!(r.scanned, 0, "超大文件不应被扫描：{:?}", r.hits);
         assert!(r.hits[0].contains("无命中"), "{:?}", r.hits);
+    }
+
+    // ========================================================================
+    // 阶段 B（2026-12）：默认基准 workspace_base + 根层级递归护栏（与 glob 同口径）
+    // ========================================================================
+
+    #[tokio::test]
+    async fn grep_without_path_starts_from_workspace_base() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        // 两个目录都在白名单内，只有 proj 被设为 base
+        let other = tmp.path().join("other");
+        let proj = tmp.path().join("proj");
+        tokio::fs::create_dir_all(&other).await.expect("mkdir");
+        tokio::fs::create_dir_all(&proj).await.expect("mkdir");
+        tokio::fs::write(other.join("o.txt"), b"needle in other\n")
+            .await
+            .expect("write");
+        tokio::fs::write(proj.join("p.txt"), b"needle in proj\n")
+            .await
+            .expect("write");
+
+        let exec = GrepExecutor::new(
+            Arc::new(
+                Policy::new(vec![other, proj.clone()], Vec::new())
+                    .with_workspace_base(Some(proj)),
+            ),
+            0,
+        );
+        let out = exec
+            .execute(&ctx(), &json!({ "pattern": "needle" }), &NoopSink)
+            .await
+            .expect("grep");
+        let r: GrepResult = serde_json::from_value(out.result).expect("decode");
+        // 从 base 扫 => 只看见 proj 下的文件，命中路径不含目录前缀
+        assert_eq!(r.hits.len(), 1, "{:?}", r.hits);
+        assert!(r.hits[0].starts_with("p.txt:"), "{:?}", r.hits);
+        assert!(r.root.ends_with("proj"), "root 应是 workspace_base：{}", r.root);
+    }
+
+    /// 🔴 递归护栏（grep 侧）：无 path + 基准为根层级时立即拒绝，不进入全盘逐文件读。
+    #[tokio::test]
+    async fn grep_without_path_at_fs_root_is_rejected_immediately() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let exec = GrepExecutor::new(Arc::new(Policy::new(vec![PathBuf::from(root)], Vec::new())), 0);
+
+        let started = std::time::Instant::now();
+        let err = exec
+            .execute(&ctx(), &json!({ "pattern": "TODO" }), &NoopSink)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        match err {
+            ExecError::PathDenied { reason, .. } => assert_eq!(
+                reason,
+                DenyReason::RecursiveTooBroad,
+                "根层级 + 无 path 必须报 RecursiveTooBroad"
+            ),
+            other => panic!("应是 PathDenied，实际 {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "护栏必须当场返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 回归：显式传 path 时护栏不介入（含显式传起点本身）。
+    #[tokio::test]
+    async fn explicit_path_is_not_affected_by_recursion_guard() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        tokio::fs::write(tmp.path().join("a.txt"), b"needle\n")
+            .await
+            .expect("write");
+        let out = exec_of(tmp.path())
+            .execute(
+                &ctx(),
+                &json!({ "pattern": "needle", "path": tmp.path().to_string_lossy() }),
+                &NoopSink,
+            )
+            .await
+            .expect("显式 path 不该被护栏拦下");
+        let r: GrepResult = serde_json::from_value(out.result).expect("decode");
+        assert_eq!(r.hits.len(), 1, "{:?}", r.hits);
     }
 }

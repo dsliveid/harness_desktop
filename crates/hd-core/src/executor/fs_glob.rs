@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 
 use crate::executor::fs_util;
-use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
+use crate::executor::{DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
 use crate::security::guard::Policy;
 
 /// 默认结果条数上限。逐字对齐服务端 `fs.go:50` 的 `defaultGlobLimit = 200`。
@@ -206,6 +206,20 @@ impl Executor for GlobExecutor {
         // executor 可能被单独装配到 CLI/单测，安全判定不能依赖外部约定）
         let base = fs_util::resolve_base(&self.policy, raw_path.as_deref())?;
         let shown = fs_util::shown(&base);
+
+        // 🔴 递归扫描护栏（2026-12）：**未显式指定 path** 且基准退化成文件系统根层级
+        // （端侧初始白名单 = default_roots() = 整机所有盘符）时，一次 `**/x` 等于全盘递归，
+        // 只会跑满 30s 再被 Guarded 时限闸掐成不可解释的 `timeout: 执行超时`。
+        // 这里当场返回可行动错误（请在参数中指定起始目录），比让用户等 30 秒更诚实。
+        //
+        // 显式传了 path 的行为**完全不变**：哪怕用户明确要求从 `C:\` 扫，也照旧执行
+        // ——护栏只针对「默认基准退化」，不限制用户的明确指令。
+        if raw_path.is_none() && fs_util::is_fs_root_level(&base) {
+            return Err(ExecError::PathDenied {
+                path: shown.to_string_lossy().into_owned(),
+                reason: DenyReason::RecursiveTooBroad,
+            });
+        }
 
         // 支持 `limit` 但只允许调小（与服务端 fs.go:349-352 的语义一致）
         let limit = args
@@ -437,5 +451,92 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, ExecError::Timeout);
+    }
+
+    // ========================================================================
+    // 阶段 B（2026-12）：默认基准 workspace_base + 根层级递归护栏
+    // ========================================================================
+
+    #[tokio::test]
+    async fn glob_without_path_starts_from_workspace_base() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        // 两个目录都是白名单根，但只有 proj 被设为 base：必须从 proj 扫
+        let other = tmp.path().join("other");
+        let proj = tmp.path().join("proj");
+        tokio::fs::create_dir_all(other.join("deep")).await.expect("mkdir");
+        tokio::fs::create_dir_all(proj.join("deep")).await.expect("mkdir");
+        tokio::fs::write(other.join("deep/other.rs"), b"fn o() {}")
+            .await
+            .expect("write");
+        tokio::fs::write(proj.join("deep/target.rs"), b"fn t() {}")
+            .await
+            .expect("write");
+
+        let exec = GlobExecutor::new(
+            Arc::new(
+                Policy::new(vec![other.clone(), proj.clone()], Vec::new())
+                    .with_workspace_base(Some(proj.clone())),
+            ),
+            0,
+        );
+        let out = exec
+            .execute(&ctx(), &json!({ "pattern": "**/*.rs" }), &NoopSink)
+            .await
+            .expect("glob");
+        let r: GlobResult = serde_json::from_value(out.result).expect("decode");
+        // 从 base 扫 => 只看见 proj 下的文件
+        assert_eq!(r.matches, vec!["deep/target.rs"], "{r:?}");
+        assert!(r.root.ends_with("proj"), "root 应是 workspace_base：{}", r.root);
+    }
+
+    /// 🔴 递归护栏：未传 path 且基准是文件系统根层级时必须**立即**返回
+    /// `path_denied`（RecursiveTooBroad），绝不能真去全盘递归跑满 20s 超时。
+    #[tokio::test]
+    async fn glob_without_path_at_fs_root_is_rejected_immediately() {
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let policy = Arc::new(Policy::new(vec![PathBuf::from(root)], Vec::new()));
+        let exec = GlobExecutor::new(policy, 0);
+
+        let started = std::time::Instant::now();
+        let err = exec
+            .execute(&ctx(), &json!({ "pattern": "**/go.mod" }), &NoopSink)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+
+        match err {
+            ExecError::PathDenied { reason, .. } => assert_eq!(
+                reason,
+                DenyReason::RecursiveTooBroad,
+                "根层级 + 无 path 必须报 RecursiveTooBroad"
+            ),
+            other => panic!("应是 PathDenied，实际 {other:?}"),
+        }
+        // 护栏必须在遍历之前生效：给足余量，但绝不能接近 20s 的工具上限
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "护栏必须当场返回，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 回归：**显式**传了 path 时行为完全不变（哪怕显式指定盘符根也照旧执行，
+    /// 那是用户的明确指令，不属「默认基准退化」）。
+    #[tokio::test]
+    async fn explicit_path_is_not_affected_by_recursion_guard() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        fixture(tmp.path()).await;
+        // 显式传根本身与显式传子目录都必须正常工作
+        for p in [tmp.path().to_path_buf(), tmp.path().join("src")] {
+            let r = glob(
+                tmp.path(),
+                json!({ "pattern": "*.md", "path": p.to_string_lossy() }),
+            )
+            .await;
+            match r {
+                Ok(_) => {}
+                // src 下没有 md，返回空列表也是成功
+                Err(e) => panic!("显式 path 不该被护栏拦下：{p:?} → {e:?}"),
+            }
+        }
     }
 }

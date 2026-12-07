@@ -120,7 +120,7 @@ pub struct ErrorPayload {
 /// 🔴 刻意**不设** `task_id` 字段：Go 侧 `TaskID` 与 `ToolEventID` 值恒等
 /// （`protocol.go:235` 注释「端侧据此做幂等」）。只解析 `tool_event_id` 可从类型层
 /// 杜绝二者分叉——想用 task_id 就必须显式写 `tool_event_id.clone()`，无法拿错。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDispatchPayload {
     /// 关联 Run。
     pub run_id: String,
@@ -136,6 +136,26 @@ pub struct TaskDispatchPayload {
     /// 重派次数（>=1）。
     #[serde(default = "default_attempt")]
     pub attempt: i32,
+    /// 会话工作区根：**端侧机器上的绝对路径**（阶段 C，2026-12 增量可选字段）。
+    ///
+    /// ## 语义：默认扫描起点，**不是授权**
+    ///
+    /// 服务端的会话工作区根（`harness_go` 的 `WorkspaceRoot`）是**服务端视角**的真实目录；
+    /// 端侧机器上对应位置由服务端按会话配置下发。它只用来回答「`glob`/`grep` 没显式
+    /// 传 `path` 时从哪开始扫」，因此端侧只会把它喂给
+    /// `hd_core::Policy::set_workspace_base` —— 🔴 **绝不**并入 `Policy::roots` 白名单
+    /// （那等于一次任务派发就把该目录提升为可读写根）。
+    ///
+    /// ## 向后兼容
+    ///
+    /// `#[serde(default)]`：旧服务端根本不发这个键（Go 侧 `omitempty`），必须照样能解析；
+    /// 缺省即空串，端侧按「不设置默认起点、沿用旧口径」处理。
+    ///
+    /// `skip_serializing_if`：与 Go 的 `omitempty` 逐字符对齐。本结构体本是服→端单向
+    /// （只 `Deserialize`），但测试要证明「空串不出现」就必须能序列化一次 —— 加
+    /// `Serialize` 是纯增量、不改变任何既有解析语义，也让 Go/Rust 双向门禁可对齐。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_root: String,
 }
 
 fn default_attempt() -> i32 {
@@ -283,4 +303,71 @@ pub struct FsListResultPayload {
 /// `skip_serializing_if` 需要的「为假」判定（Go 侧 `omitempty` 语义）。
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+// ============ 工作区能力原语调用（能力代理，2026-12） ============
+//
+// 服务端真源：`harness_go/internal/device/protocol.go` 的
+// `WorkspaceInvokePayload` / `WorkspaceInvokeResultPayload`。
+// 字段名必须逐字对齐（JSON 标签），否则服务端解不出请求。
+
+/// 能力原语操作名（对齐 Go 侧 `WorkspaceOp*` 常量）。
+pub mod workspace_op {
+    /// 读取文件，返回 base64 内容。
+    pub const READ_FILE: &str = "read_file";
+    /// 写入文件，data 为 base64 内容。
+    pub const WRITE_FILE: &str = "write_file";
+    /// 列举目录，只返回条目名。
+    pub const LIST: &str = "list";
+}
+
+/// 能力原语调用请求（服→端）。
+///
+/// `path` 是**相对于端侧工作区根**的路径（绝对路径亦接受）；端侧必须自己过
+/// `Policy::check_path_input` / `check_path_for_write_input`——沙箱判定不可外包。
+///
+/// 📌 2026-12：归一（相对路径 → 工作区根拼接）**只在 `Policy` 内发生一次**。
+/// 此前调用方各自手写 `root.join()`，漏写一处就会让「同一份参数在服务端本地执行
+/// 成功、派到设备端却报 fs.path_denied」——这是实测踩过的真实事故。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInvokePayload {
+    /// 操作名（见 [`workspace_op`]）。
+    #[serde(default)]
+    pub op: String,
+    /// 相对工作区根的路径（空串 = 工作区根本身，仅 list 有意义）。
+    #[serde(default)]
+    pub path: String,
+    /// base64 编码的写入内容（仅 write_file）。
+    #[serde(default)]
+    pub data: String,
+}
+
+/// 能力原语调用结果（端→服）。
+///
+/// 成功与失败同帧承载（对齐 `FsListResultPayload` 的 error/code 形态），
+/// 服务端按 `ok` 判定。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInvokeResultPayload {
+    /// base64 编码的读取内容（仅 read_file 成功时给出）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+    /// 目录条目名（仅 list 成功时给出）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
+    /// 读写字节数（便于服务端做上限与审计校验）。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub size: i64,
+    /// 是否成功。false 时必须带 `code` 与 `error`。
+    pub ok: bool,
+    /// 端侧错误码（path_denied / path_not_found / bad_args / io / timeout）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// 可读错误文案。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+}
+
+/// `skip_serializing_if` 需要的「为零」判定（Go 侧 `omitempty` 语义）。
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }

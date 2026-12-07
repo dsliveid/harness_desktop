@@ -410,6 +410,7 @@ async fn executor_failure_is_reported_with_apperr_code() {
         Arc::clone(&calls),
         Some(ExecError::PathDenied {
             path: "C:\\secret".to_string(),
+            reason: hd_core::DenyReason::OutsideRoots,
         }),
     );
 

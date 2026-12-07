@@ -66,6 +66,12 @@ enum ControlSignal {
     ReloadPolicy {
         roots: Vec<String>,
         exec_allowlist: Vec<String>,
+        /// 递归检索工具的默认起点（可选，阶段 C 2026-12）。
+        ///
+        /// `None` 表示「宿主没发这个字段」→ 重建时不设 base（旧行为）；
+        /// `Some("")` 视为显式清空。之所以不把二者混成一个语义：宿主若想
+        /// 主动清掉 base，必须能表达出来（`Some("")`），否则就永远只能设不能清。
+        workspace_base: Option<String>,
     },
     /// 请求优雅退出。
     Shutdown,
@@ -239,11 +245,13 @@ async fn run_async_body(
                         Ok(Some(IpcCommand::ReloadPolicy {
                             roots,
                             exec_allowlist,
+                            workspace_base,
                         })) => {
                             if sig_tx
                                 .send(ControlSignal::ReloadPolicy {
                                     roots,
                                     exec_allowlist,
+                                    workspace_base,
                                 })
                                 .is_err()
                             {
@@ -355,21 +363,33 @@ async fn run_async_body(
                         tracing::info!("收到 shutdown 或 stdin EOF，优雅退出");
                         return 0;
                     }
-                    Some(ControlSignal::ReloadPolicy { roots, exec_allowlist }) => {
+                    Some(ControlSignal::ReloadPolicy { roots, exec_allowlist, workspace_base }) => {
                         // 真正生效，而不是记一条 warn 就完事：重建 Router 并替换进 supervisor。
                         // 重建而非原地改 Policy，是因为 `Guarded` 持有 `Arc<Policy>` 快照，
                         // 原地改需要内部可变性，反而更容易漏掉某条路径的重新校验。
                         let paths: Vec<std::path::PathBuf> =
                             roots.iter().map(std::path::PathBuf::from).collect();
+                        // 可选 base（阶段 C 2026-12）：`None` = 宿主没发 → 不设（旧行为）；
+                        // `Some("")` = 显式清空（置 None，不留 warn 噪音）；`Some(p)` = 设为 p
+                        // （不可解析时由 `Policy` 内部丢弃并 warn）。
+                        //
+                        // 🔴 这条通路与服务端 `task.dispatch` 的 `workspace_root` **互不影响**：
+                        // 本字段只在重建这一刻决定初始值，之后仍可被每次派发热更覆盖。
+                        let base = workspace_base
+                            .filter(|s| !s.is_empty())
+                            .map(std::path::PathBuf::from);
                         tracing::info!(
                             roots = ?roots,
                             exec_allowlist = ?exec_allowlist,
+                            workspace_base = ?base,
                             "reload_policy：重建 Router 并继续运行"
                         );
                         // 🔴 重建时同样要带上已装工具：否则用户改一次设置，已装工具就全部消失
                         //    （`tool_names()` 直接由这次构建决定，`hello` 的清单也随之缩水）。
                         let (rebuilt, installed_count) =
-                            crate::installer::build_router_with_installed_tools(paths, &cap_dir);
+                            crate::installer::build_router_with_installed_tools_and_base(
+                                paths, &cap_dir, base,
+                            );
                         tracing::info!(
                             installed_tools = installed_count,
                             "reload_policy：已重建 Router 并重新装载已装工具"
@@ -394,9 +414,37 @@ async fn run_async_body(
 /// 表现为「联调通过、CLI 说工具不存在」。
 ///
 /// `roots` 是工作区白名单根（空 = 拒绝一切，见 [`hd_core::Policy`] 的 fail-closed）。
+///
+/// ## 与 [`build_tool_router_with_base`] 的关系
+///
+/// 本函数**签名保持不变**（大量既有调用点与测试依赖它）。它等价于
+/// `build_tool_router_with_base(roots, None)`，即「不设默认扫描起点，回落到 roots 首根」。
 #[must_use]
 pub fn build_tool_router(roots: Vec<std::path::PathBuf>) -> Router {
-    let policy = std::sync::Arc::new(hd_core::Policy::new(roots, Vec::new()));
+    build_tool_router_with_base(roots, None)
+}
+
+/// 同上，但额外指定「递归检索工具的默认起点」（阶段 C，2026-12）。
+///
+/// ## 为什么要单独一个函数而不是给 [`build_tool_router`] 加参数
+///
+/// `build_tool_router` 有十几个既有调用点（能力申报、安装器、CLI 本地派发、单测），
+/// 加参数等于全量改动且每处都要决定「传什么 base」，其中大部分答案确实是 `None`。
+/// 新开一个入口把「带 base」变成**显式选择**：想用的人写得出，不想用的人零改动。
+///
+/// ## base 的边界（🔴 红线）
+///
+/// `base` 只交给 `Policy::with_workspace_base`，**绝不** push 进 `roots`：
+/// 前者是「没传 path 时从哪开始扫」，后者是「允许访问哪里」。混为一处等于一次任务
+/// 派发就把该目录提升为可读写根。
+#[must_use]
+pub fn build_tool_router_with_base(
+    roots: Vec<std::path::PathBuf>,
+    base: Option<std::path::PathBuf>,
+) -> Router {
+    let policy = std::sync::Arc::new(
+        hd_core::Policy::new(roots, Vec::new()).with_workspace_base(base),
+    );
     let mut router = Router::new(
         std::sync::Arc::clone(&policy),
         std::sync::Arc::new(hd_core::NullAuditSink),
@@ -429,6 +477,25 @@ pub fn build_tool_router(roots: Vec<std::path::PathBuf>) -> Router {
     router.register(hd_core::FileOutlineExecutor::new(std::sync::Arc::clone(
         &policy,
     )));
+    // 写入面（P1）：写文件是**真实磁盘副作用**，风险高于读取面一个量级。
+    // 五条措施（写入专用闸门 / 体积上限拒绝 / 原子写 / 快照基线 / CRLF 归一）
+    // 全部收在 hd_core::executor::fs_util 写入面各节与 snapshot 模块里。
+    //
+    // 快照仓库的根目录**必须在工作区白名单之外**（否则 Agent 自己的 glob/grep
+    // 会把快照当项目文件扫出来）。这里用宿主下发的 state 目录派生。
+    let snapshot_root = crate::installer::default_cap_dir()
+        .parent()
+        .map(|p| p.join("snapshots").join("write"))
+        .unwrap_or_else(|| std::path::PathBuf::from("snapshots").join("write"));
+    let snapshots = std::sync::Arc::new(hd_core::SnapshotStore::new(snapshot_root));
+    router.register(hd_core::WriteFileExecutor::new(
+        std::sync::Arc::clone(&policy),
+        Some(std::sync::Arc::clone(&snapshots)),
+    ));
+    router.register(hd_core::EditFileExecutor::new(
+        std::sync::Arc::clone(&policy),
+        Some(snapshots),
+    ));
     router
 }
 
@@ -512,6 +579,8 @@ pub fn dispatch_once(
             args,
             deadline: deadline_ms,
             attempt: 1,
+            // 本地单次派发不涉及服务端会话：不设工作区根（沿用 roots 首根）。
+            workspace_root: String::new(),
         };
 
         let sink = CollectingSink::default();
@@ -704,6 +773,7 @@ mod tests {
                 .unwrap_or(0))
                 + 30_000,
             attempt: 0,
+            workspace_root: String::new(),
         };
         let out = router.dispatch(&payload, &hd_core::NoopSink).await;
         // 未在 exec 白名单 → 必须被 Guarded 的工具闸拒绝（not_allowed）

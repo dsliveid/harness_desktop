@@ -33,6 +33,7 @@ pub mod reconnect;
 pub mod router;
 pub mod supervisor;
 pub mod transport;
+pub mod workspace_invoke;
 
 pub use capabilities::{
     capabilities_hash, capabilities_of, installed_tools_of, local_report, reportable_capabilities,

@@ -90,6 +90,20 @@ pub enum IpcCommand {
         roots: Vec<String>,
         /// 允许执行的命令名（如 `git` / `node`）。
         exec_allowlist: Vec<String>,
+        /// 递归检索工具的默认起点（阶段 C，2026-12 增量**可选**字段）。
+        ///
+        /// ## 为什么可与「服务端下发的 `workspace_root`」并存而不互相覆盖
+        ///
+        /// 两者是**独立通路**：本字段来自宿主（启动期/改设置时一次），
+        /// `task.dispatch` 里的 `workspace_root` 来自服务端（每个任务一次）。
+        /// 前者重建 Router（连 roots 一起换），后者只热更默认扫描起点。
+        ///
+        /// ## 旧宿主兼容
+        ///
+        /// `#[serde(default)]`：旧宿主不会发这个键，缺省 `None` = **不动**初始 base，
+        /// 行为与改造前完全一致（绝不因为缺字段而把 base 清空）。
+        #[serde(default)]
+        workspace_base: Option<String>,
     },
     /// 请求优雅退出。
     Shutdown,
@@ -305,9 +319,38 @@ mod tests {
             IpcCommand::ReloadPolicy {
                 roots,
                 exec_allowlist,
+                workspace_base,
             } => {
                 assert_eq!(roots, vec!["C:\\Users\\me\\work".to_string()]);
                 assert_eq!(exec_allowlist, vec!["git".to_string(), "node".to_string()]);
+                assert!(
+                    workspace_base.is_none(),
+                    "旧宿主不发该键 → None（不得把 base 误清成空）"
+                );
+            }
+            other => panic!("应解析为 reload_policy，实际 {other:?}"),
+        }
+    }
+
+    /// 阶段 C（2026-12）：`reload_policy` 的**可选** `workspace_base` 字段。
+    ///
+    /// 两条都要测：不发（旧宿主，行为必须不变）与发（新宿主，值必须原样到手）。
+    /// 缺前者会让「宿主升级滞后」直接打断策略热更；缺后者则新字段形同虚设。
+    #[test]
+    fn parses_reload_policy_with_optional_workspace_base() {
+        let line = r#"{"op":"reload_policy","roots":["C:\\work"],"exec_allowlist":[],"workspace_base":"C:\\work\\proj"}"#;
+        match parse_command(line).expect("应当解析成功") {
+            IpcCommand::ReloadPolicy { workspace_base, .. } => {
+                assert_eq!(workspace_base.as_deref(), Some(r"C:\work\proj"));
+            }
+            other => panic!("应解析为 reload_policy，实际 {other:?}"),
+        }
+
+        // 显式空串也是一种合法输入（宿主想表达「清掉 base」）。
+        let line = r#"{"op":"reload_policy","roots":[],"exec_allowlist":[],"workspace_base":""}"#;
+        match parse_command(line).expect("应当解析成功") {
+            IpcCommand::ReloadPolicy { workspace_base, .. } => {
+                assert_eq!(workspace_base.as_deref(), Some(""));
             }
             other => panic!("应解析为 reload_policy，实际 {other:?}"),
         }

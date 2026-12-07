@@ -67,6 +67,46 @@ pub(crate) fn is_within(parent: &Path, child: &Path) -> bool {
     pk.iter().zip(ck.iter()).all(|(a, b)| a == b)
 }
 
+/// 判定路径是否处于**文件系统根层级**（`C:\` / `/`，或 Windows 盘符根的等价形态）。
+///
+/// ## 为什么落在这里（而不是 executor/fs_util.rs）
+///
+/// 2026-12：`executor::fs_util` 依赖 `security::guard::Policy`（`resolve_base` 要吃
+/// `&Policy`）。而 `Policy::absolutize` 也需要这个判定来做「基准退化成盘符根就
+/// fail-closed」的兜底 —— 若把判定留在 `fs_util`，`guard` 反向依赖 `fs_util` 就会
+/// 形成模块循环。因此下沉到 `security::paths`：它是 guard 与 fs 两边共同的底层，
+/// 本来就只有「路径语义原语」，放这里既不复用依赖也不引入循环。
+///
+/// ## 为什么需要这个判定
+///
+/// 端侧初始白名单是 `default_roots()` = **整机所有盘符**。若 `glob{pattern:"**/go.mod"}`
+/// 没带 `path`，基准就退化成 `C:\`，一次检索等于全盘递归 —— 必然撞上
+/// `Limits::default().timeout`（30s）并被 Guarded 的时限闸掐成 `timeout: 执行超时`，
+/// 对模型和用户都是不可解释的失败。识别出「基准就是根层级」后由调用方直接给
+/// 可行动错误（指定起始目录），比让用户等 30 秒更诚实。
+///
+/// ## 判据（不新造归一逻辑，纯靠 `Path` 组件语义）
+///
+/// 1. `parent()` 为 `None` → 根（Windows `C:\` 的 parent 是 `None`）；
+/// 2. `parent() == Some(self)` → 某些平台的根自指形态；
+/// 3. 末级组件是 `Prefix`（`C:`）或 `RootDir`（`/`）→ 覆盖 `C:` 这类无尾分隔符写法。
+///
+/// 三条任一命中即视为根层级；**相对路径一律返回 false**（它的基准不可信，
+/// 但那种情况会先被三闸的闸 2 拒掉，不会走到这里）。
+pub fn is_fs_root_level(p: &Path) -> bool {
+    match p.parent() {
+        // 根：没有上级
+        None => return true,
+        // 根自指（部分平台/部分形态）
+        Some(parent) if parent == p => return true,
+        Some(_) => {}
+    }
+    matches!(
+        p.components().next_back(),
+        Some(Component::Prefix(_)) | Some(Component::RootDir)
+    )
+}
+
 /// 归一一个已存在的路径；失败返回 `None`（不存在 / 权限不足）。
 ///
 /// `canonicalize` 会**解开整条父链上的符号链接与 Windows 重解析点**，

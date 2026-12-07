@@ -11,9 +11,11 @@ use async_trait::async_trait;
 use tracing::warn;
 
 use crate::executor::{
-    ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink, SourceTrust,
+    DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink, SourceTrust,
 };
-use crate::security::paths::{canonical, display_path, has_dotdot_segment, is_within};
+use crate::security::paths::{
+    canonical, display_path, has_dotdot_segment, is_fs_root_level, is_within,
+};
 use crate::security::redact::scrub;
 
 /// 参数里被视为「路径」的字段名。收窄成固定清单而不是「凡是字符串都当路径」：
@@ -21,12 +23,62 @@ use crate::security::redact::scrub;
 const PATH_ARG_KEYS: [&str; 5] = ["path", "dir", "cwd", "target", "root"];
 
 /// 本地安全策略：能碰哪些目录、能跑哪些工具。
-#[derive(Debug, Clone, Default)]
+///
+/// 📌 2026-12（阶段 C 最小增量）：`Clone` 改为**手写**，因为 `workspace_base` 变成了
+/// `Arc<RwLock<Option<PathBuf>>>`（允许持有 `Arc<Policy>` 的 router 在收到服务端下发的
+/// `workspace_root` 时热更默认扫描起点，而不必重建整个 Router）。语义见 `impl Clone`。
+#[derive(Debug, Default)]
 pub struct Policy {
     /// 白名单根，**全部是 canonicalize 之后的形态**（`\\?\` 前缀已剥掉）。
     roots: Vec<PathBuf>,
     /// 允许执行的工具名；为空表示「不限制」（由 router 侧的能力声明负责）。
     exec_allowlist: Vec<String>,
+    /// `glob` / `grep` 这类**递归检索**工具在「调用方没显式传 path」时的默认起点
+    /// （同样是 canonicalize 之后的形态，与 [`Self::roots`] 同口径）。
+    ///
+    /// ## 🔴 红线：**绝不**把 workspace_base 并入 roots 白名单
+    ///
+    /// 二者语义完全不同，混为一处等于严重越权：
+    /// - `roots`  回答「**允许**访问哪里」——是授权集合，闸 3 用它做归属比对；
+    /// - `workspace_base` 只回答「没指定时**默认从哪开始扫**」——是建议起点，
+    ///   它自己**仍要**过一遍 [`Self::check_path`]，落在 roots 之外一样被拒。
+    ///
+    /// 若把 base `push` 进 roots，一次任务派发（服务端传 `workspace_root`）就会把整台
+    /// 机器上那个目录提升为可读写根，而调用方本意只是「让 glob 从项目目录开始扫」。
+    /// 该字段因此是私有且**只能**由 [`Self::with_workspace_base`] / [`Self::set_workspace_base`]
+    /// 赋值。
+    ///
+    /// ## 为什么是 `Arc<RwLock<..>>` 而不是裸 `Option<PathBuf>`
+    ///
+    /// `glob`/`grep` 这类 executor 在**构建时**就把 `Arc<Policy>` 克隆进了自己（见
+    /// `cli::build_tool_router`），`Guarded` 又各自持有一份。若 base 是普通字段，
+    /// 「在 dispatch 里派生一份带 base 的新 Policy」不会被这些既有 `Arc` 看到 ——
+    /// 改了等于没改。用内部可变性让**同一实例**被所有持有者共享，热更才对全体生效。
+    workspace_base: Arc<std::sync::RwLock<Option<PathBuf>>>,
+}
+
+/// 手动 `Clone`：**深拷贝** `workspace_base` 的内容，而不是共享同一个 `Arc<RwLock<..>>`。
+///
+/// ## 为什么不是 `#[derive(Clone)]` 的默认行为
+///
+/// 默认的 `Arc` clone 会让「克隆体」与「源」指向同一把锁 —— 于是 `set_workspace_base`
+/// 在一处被调用，看起来毫无关联的另一处也会跟着变。这属于隐式别名，排查成本极高。
+/// 这里恢复**近似值语义**：既有所有 `Policy::clone()` 的调用点行为保持不变
+/// （克隆时是什么 base，克隆体就是什么 base，此后各自独立）。
+///
+/// ## 为什么不是「精确值语义」的 `Option<PathBuf>`
+///
+/// 因为热更必须对**同一个实例的所有 `Arc` 持有者**生效（executor 各自捕获了一份
+/// `Arc<Policy>`）。共享只允许发生在 `Arc<Policy>` 这一层，`Clone` 出来的新 `Policy`
+/// 是另一个实例，理应互不影响。
+impl Clone for Policy {
+    fn clone(&self) -> Self {
+        Self {
+            roots: self.roots.clone(),
+            exec_allowlist: self.exec_allowlist.clone(),
+            workspace_base: Arc::new(std::sync::RwLock::new(self.workspace_base())),
+        }
+    }
 }
 
 impl Policy {
@@ -45,12 +97,87 @@ impl Policy {
         Self {
             roots: kept,
             exec_allowlist,
+            // 默认不设默认扫描起点：旧宿主/旧调用点行为完全不变（回落到 roots 首根）。
+            workspace_base: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// 设置「递归检索工具的默认起点」（builder 形态）。
+    ///
+    /// ## 为什么这里也要 canonicalize + fail-closed
+    ///
+    /// `workspace_base` 会被直接当作遍历起点交给 `tokio::fs::read_dir`。若它带
+    /// `..` 段、是相对路径或指向不存在的目录，猜一个「看起来差不多」的路径就等于
+    /// 把扫描范围交给猜测。解析失败时**丢弃并告警**，`resolve_base` 自然回落到
+    /// [`Self::roots`] 首根 —— 与「没设过」完全等价，不会有中间态。
+    ///
+    /// ## 为什么 canonicalize（而不是原样保留）
+    ///
+    /// 与 roots 同口径：软链/重解析点必须先解开，否则后续 [`Self::check_path`]
+    /// 归属比对（组件级）会拿一个「看起来在根内、实际在根外」的路径去比。
+    ///
+    /// 📌 2026-12：实现改为转调 [`Self::set_workspace_base`]，两条入口共用同一份
+    /// 解析/告警逻辑（抄一份必然在某天只被修一处）。签名与语义保持原样。
+    pub fn with_workspace_base(self, base: Option<PathBuf>) -> Self {
+        self.set_workspace_base(base);
+        self
+    }
+
+    /// 原地热更「递归检索工具的默认起点」（阶段 C，2026-12）。
+    ///
+    /// ## 为什么需要非 consuming 的入口
+    ///
+    /// `Router` 持有的、以及每个 `Guarded`/executor 捕获的都是**同一个** `Arc<Policy>`。
+    /// 服务端每次派发都可能带不同的 `workspace_root`（会话切换），若只能 consuming
+    /// 地重建，就不得不重建整个 Router（连幂等缓存与已装工具都要重来）。
+    /// 这里只改一个字段，且通过共享的 `Arc<RwLock<..>>` 对所有持有者立即生效。
+    ///
+    /// ## 语义与 [`Self::with_workspace_base`] **完全一致**
+    ///
+    /// 同样 canonicalize + fail-closed（解析失败即置 `None` 并 warn），
+    /// **同样不碰 roots**：base 不是授权，落在 roots 之外依旧过不了三闸。
+    pub fn set_workspace_base(&self, base: Option<PathBuf>) {
+        let next = match base {
+            Some(b) => match canonical(&b) {
+                Some(real) => Some(display_path(&real)),
+                None => {
+                    warn!(
+                        base = %b.display(),
+                        "workspace_base 无法解析，已丢弃（fail-closed：回落到白名单首根）"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        match self.workspace_base.write() {
+            Ok(mut w) => *w = next,
+            // 锁中毒只可能是别的线程在持锁时 panic。此时**宁可回落到没有 base**
+            // （保守：扫描范围回到 roots 首根），也不 panic 掉整个 Runner。
+            Err(poisoned) => {
+                warn!("workspace_base 锁中毒，已重置为未设置（回落到白名单首根）");
+                *poisoned.into_inner() = None;
+            }
         }
     }
 
     /// 白名单根（已是归一形态，可直接用于展示与比对）。
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
+    }
+
+    /// 递归检索工具的默认起点；`None` 表示未设置（调用方应回落到 [`Self::roots`] 首根）。
+    ///
+    /// 取到的值**不是**授权凭证：消费方仍必须过一次 [`Self::check_path`]。
+    ///
+    /// 返回**所有权数据**（而非 `&Path`）：base 现在活在 `RwLock` 里，返回借用会把
+    /// 读锁 guard 的生命周期泄漏给调用方（忘 drop 就会把热更写锁永久卡住）。
+    /// 这只是一次 `PathBuf` 克隆，调用频次也仅限「每次 glob/grep 解析基准」。
+    pub fn workspace_base(&self) -> Option<PathBuf> {
+        match self.workspace_base.read() {
+            Ok(r) => r.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// 工具是否在允许清单内。清单为空视为不限（调用方只在明确配置时才受限）。
@@ -74,27 +201,32 @@ impl Policy {
     /// 闸序刻意固定：先拒原始输入里的 `..`，再杜绝相对路径，最后才做白名单归属。
     /// 顺序颠倒就会出现「已经被 clean 抹平的路径看起来很无辜」的漏洞。
     pub fn check_path(&self, p: &Path) -> Result<PathBuf, ExecError> {
-        let deny = || ExecError::PathDenied {
+        let deny = |reason: DenyReason| ExecError::PathDenied {
             path: p.to_string_lossy().into_owned(),
+            reason,
         };
 
         // 闸 1：显式拒绝含 `..` 段的**原始输入**。
         // 必须在 clean/canonicalize 之前判断，否则 `a/../../../etc` 会被抹平后蒙混过关。
         // 出处：harness_go/internal/api/fs_handler.go:108-119 fsContainsDotDot。
         if has_dotdot_segment(p) {
-            return Err(deny());
+            return Err(deny(DenyReason::DotDot));
         }
 
         // 闸 2 的前置：必须绝对路径。相对路径的语义依赖进程 CWD（Runner 的 CWD 不由用户控制，
         // 也可能被后续代码改动），用它做安全判断等于没有判断。对齐 fs_handler.go:148-151。
+        //
+        // 📌 2026-12：调用方若要传**相对路径**，必须先过 [`Self::absolutize`]（或用
+        // [`Self::check_path_input`]），由本模块统一拼上白名单首根。本函数只接受
+        // 「已绝对化的输入」，这道闸因此永不放松。
         if !p.is_absolute() {
-            return Err(deny());
+            return Err(deny(DenyReason::NotAbsolute));
         }
 
         // 白名单为空 → 一律拒绝（失败即关闭，绝不放行全盘）。
         // 出处：fs_handler.go:154-156「服务端未配置可浏览的目录范围」。
         if self.roots.is_empty() {
-            return Err(deny());
+            return Err(deny(DenyReason::EmptyRoots));
         }
 
         // 闸 2：归一化。canonicalize 会解开整条父链上的软链/重解析点，
@@ -111,9 +243,9 @@ impl Policy {
                         })
                     }
                     // 权限不足或其它系统错误：按「拒绝」处理，不回显系统细节（防信息泄漏）
-                    Err(_) => Err(deny()),
+                    Err(_) => Err(deny(DenyReason::OutsideRoots)),
                     // metadata 成功但 canonicalize 失败（极少数竞态）：保守拒绝
-                    Ok(_) => Err(deny()),
+                    Ok(_) => Err(deny(DenyReason::OutsideRoots)),
                 };
             }
         };
@@ -123,8 +255,120 @@ impl Policy {
         if self.roots.iter().any(|root| is_within(root, &real)) {
             Ok(real)
         } else {
-            Err(deny())
+            Err(deny(DenyReason::OutsideRoots))
         }
+    }
+
+    /// 把用户/模型传来的路径归一成**候选绝对路径**（方案 A，2026-12）。
+    ///
+    /// ## 它解决什么问题
+    ///
+    /// 服务端提示词明确告诉模型「文件工具的相对路径都以会话工作区为根」
+    /// （`harness_go/internal/service/system_prompt.go:48-50`），因此模型传相对路径是
+    /// **合规行为**。此前只有「服务端本地执行」与「能力代理 workspace.invoke」两条通道
+    /// 会把它拼成绝对路径，**工具直派 task.dispatch 这条通道漏了这一步** ——
+    /// 于是同一个工具调用一旦被路由到设备端，就必然撞上闸 2 被拒。
+    ///
+    /// ## 铁律：本函数**只构造候选路径，不做任何安全判定**
+    ///
+    /// 拼接用的基准见下方「基准链」，归属校验、软链解析、组件级比对全部仍由
+    /// [`Self::check_path`] / [`Self::check_path_for_write`] 承担。因此
+    /// 「靠相对路径绕过白名单」在结构上不可能发生。
+    ///
+    /// ## 🔴 基准链必须与 `fs_util::resolve_base` **完全同一条**（2026-12 P0 事故）
+    ///
+    /// 实测事故：同一份提示词下的同一相对路径，`glob`（走 `resolve_base`）正确落到
+    /// 会话工作区根 `F:\WorkSpace\Other\harness_go`，而 `list_dir` / `read_file` /
+    /// `write_file` / `edit_file`（走本函数）落到 `C:\` —— 于是
+    /// `list_dir{"path":"."}` 的 status 是 **ok** 却返回 C 盘根目录列表（`$RECYCLE.BIN` /
+    /// `Program Files` / `inetpub`…），模型拿着这份**静默失真**的结果继续推理；
+    /// `read_file{"path":"go.mod"}` 则报 `目录不存在：C:\go.mod`。
+    ///
+    /// 根因就是「两个实现各写一套基准」：`resolve_base` 已经改成
+    /// `workspace_base().or_else(roots 首根)`，而这里仍只认 `roots.first()`，
+    /// 端侧初始 roots 是整机盘符（A:→Z:），首个恒为 `C:\`。这类事故的**结构性来源**
+    /// 就是同一语义有两份实现，所以此处不新写逻辑，直接照抄同一条基准链。
+    ///
+    /// ## 兜底：基准退化成文件系统根层级时 **fail-closed**
+    ///
+    /// 未设 `workspace_base` 且首根就是盘符根（`C:\`）时，`root.join(p)` 得到的
+    /// `C:\go.mod` 是个**看起来合法但毫无意义**的路径：读它是 404、写它是把文件丢到
+    /// C 盘根下（用户完全没指定），`"."` 更是直接列出整盘。与其静默产出错位置，
+    /// 不如返回可行动错误（`RecursiveTooBroad`，文案已含「请在参数中指定起始目录」）。
+    ///
+    /// ⚠️ 分寸：**只**在基准是文件系统根层级时拒绝。首根是普通目录（服务端配了
+    /// `D:\projects`，或单测里的 tempdir）时相对路径必须照旧归一，否则既有契约破掉。
+    ///
+    /// ## 闸 1 必须留在拼接之前
+    ///
+    /// `root.join("../../etc")` 的 `..` 段一旦被 `Path::join` 之外的逻辑抹平，
+    /// 穿越意图就再也看不出来了。故此处**先**判 `..`，再拼接。
+    pub fn absolutize(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        // 闸 1 前移：相对路径同样可能带穿越段，必须在任何拼接之前拒绝。
+        if has_dotdot_segment(p) {
+            return Err(ExecError::PathDenied {
+                path: p.to_string_lossy().into_owned(),
+                reason: DenyReason::DotDot,
+            });
+        }
+        // 已是绝对路径：原样交给后续闸门（绝对化不是本函数的职责）。
+        if p.is_absolute() {
+            return Ok(p.to_path_buf());
+        }
+
+        // 基准链（与 `fs_util::resolve_base:185-198` 逐字同源，改动必须两处同步）：
+        // `workspace_base` 优先 —— 服务端派发任务时带来的「会话工作区根」最能表达
+        // 「用户此刻在哪个项目里工作」；未设时回落白名单首根（旧行为兜底）。
+        // 注意两者形态不同：`workspace_base()` 返回所有权 `Option<PathBuf>`
+        // （内部是 RwLock，不能把读锁 guard 泄漏出去），`roots().first()` 是
+        // `&PathBuf`，故需 `.cloned()` 才能与之对齐。
+        //
+        // base 只读一次并记住来源：RwLock 允许并发热更，若上面取基准、下面再读一次
+        // 判断「有没有设过」，两次之间被 `set_workspace_base` 插入就会得出自相矛盾的
+        // 结论（拿 A 却按 B 判）—— 这里用同一个快照，语义封闭。
+        let from_workspace = self.workspace_base();
+        let using_workspace_base = from_workspace.is_some();
+        let base = from_workspace.or_else(|| self.roots.first().cloned());
+
+        let base = match base {
+            Some(b) => b,
+            // 无根可用时不能猜（猜错就是把内容写到用户没指定的地方），直接按
+            // 「无可拼接基准」拒绝，交由文案说清是配置问题而不是路径问题。
+            None => {
+                return Err(ExecError::PathDenied {
+                    path: p.to_string_lossy().into_owned(),
+                    reason: DenyReason::NotAbsolute,
+                })
+            }
+        };
+
+        // 兜底（fail-closed）：只有在「base 没设过、退化成 roots 首根」且该首根本身
+        // 就是文件系统根层级时才拒绝。显式设了 workspace_base 的场景不在此列 ——
+        // 那说明宿主/服务端确实指明了项目目录，即便它恰好是盘符根也是配置者的意图。
+        if !using_workspace_base && is_fs_root_level(&base) {
+            return Err(ExecError::PathDenied {
+                path: p.to_string_lossy().into_owned(),
+                reason: DenyReason::RecursiveTooBroad,
+            });
+        }
+
+        Ok(base.join(p))
+    }
+
+    /// 面向**用户输入**的读路径闸门：先 [`Self::absolutize`]，再 [`Self::check_path`]。
+    ///
+    /// executor 与能力代理一律用这个入口；`check_path` 则保留给「输入本身必须已是
+    /// 绝对路径」的严格场景（既有单测 `rejects_relative_path` 锁定该语义，勿改）。
+    pub fn check_path_input(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        let abs = self.absolutize(p)?;
+        self.check_path(&abs)
+    }
+
+    /// 面向**用户输入**的写路径闸门：先 [`Self::absolutize`]，再
+    /// [`Self::check_path_for_write`]。
+    pub fn check_path_for_write_input(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        let abs = self.absolutize(p)?;
+        self.check_path_for_write(&abs)
     }
 
     /// 目录的上级，若已到白名单根则返回 `None`。
@@ -150,6 +394,142 @@ impl Policy {
             None
         }
     }
+
+    /// **写入目标**的路径校验，返回归一后的绝对路径（可直接用于创建/覆盖）。
+    ///
+    /// ## 为什么不复用 [`Policy::check_path`]
+    ///
+    /// `check_path` 要求路径**已经存在**（`canonicalize` 失败即 NotFound），而
+    /// `write_file` 的语义是「创建**或**覆盖」——直接复用会让每个新文件都被判成
+    /// 「目录不存在」，功能直接不可用。
+    ///
+    /// ## 四道闸（顺序不可调换）
+    ///
+    /// 1. 原始输入含 `..` 段 → 拒绝（必须在 clean 之前判断，否则会被抹平蒙混过关）；
+    /// 2. 必须绝对路径（相对路径语义依赖进程 CWD，不可控）；
+    /// 3. **父目录**必须已存在、是目录、且落在白名单根内（父目录用 `canonical` 归一，
+    ///    因此软链逃逸在这里就变成越界）；末级允许不存在；
+    /// 4. 末级若已存在：必须是**普通文件**（目录 → 明确报错；符号链接 → 解析后仍须在
+    ///    根内，否则拒绝）。
+    ///
+    /// 另拒绝 Windows 保留名与 ADS 冒号形态：`CON`、`NUL`、`a.txt:stream` 这类名称
+    /// 在 Windows 上会被系统解释成设备或备用数据流，写进去的行为不符合用户预期。
+    pub fn check_path_for_write(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        let deny = |reason: DenyReason| ExecError::PathDenied {
+            path: p.to_string_lossy().into_owned(),
+            reason,
+        };
+
+        // 闸 1：原始输入含 `..` 段一律拒绝（与 check_path 同一判据，出处 fs_handler.go:108-119）。
+        if has_dotdot_segment(p) {
+            return Err(deny(DenyReason::DotDot));
+        }
+
+        // 闸 2：必须绝对路径（对齐 check_path 与 fs_handler.go:148-151）。
+        // 要写**相对路径**请走 [`Self::check_path_for_write_input`]。
+        if !p.is_absolute() {
+            return Err(deny(DenyReason::NotAbsolute));
+        }
+
+        // 白名单为空 → 一律拒绝（失败即关闭）。
+        if self.roots.is_empty() {
+            return Err(deny(DenyReason::EmptyRoots));
+        }
+
+        // 组件名的合法性：拒绝 NUL / ADS 冒号 / Windows 保留名。
+        // 这严格说不是「越界」，但属于「这个路径不允许写」，归入
+        // `OutsideRoots` 档（`fs.path_denied`）即可；不必为它新增一个 reason ——
+        // 用户对这类路径的可行动作与其他拒绝一致（换个路径），分档收益为零。
+        if !is_writable_component(p.file_name()) {
+            return Err(deny(DenyReason::OutsideRoots));
+        }
+
+        // 闸 3：父目录必须存在、是目录、且在根内。
+        // 注意 `parent()` 对「根下的直接子项」返回的正是根本身，因此根内写文件天然通过。
+        let parent = match p.parent() {
+            Some(parent) => parent,
+            None => return Err(deny(DenyReason::OutsideRoots)),
+        };
+        let real_parent = match canonical(parent) {
+            Some(real) => display_path(&real),
+            None => {
+                // 父目录不存在：写入会失败，但错误语义是「路径不对」而非「没权限」。
+                return Err(ExecError::PathNotFound {
+                    path: parent.to_string_lossy().into_owned(),
+                });
+            }
+        };
+        if !self.roots.iter().any(|root| is_within(root, &real_parent)) {
+            return Err(deny(DenyReason::OutsideRoots));
+        }
+
+        // 闸 4：末级若已存在，必须是普通文件；符号链接须解析后仍在根内。
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // 软链：解到真实位置再判归属，防「链接指向根外」。
+                    let real = match canonical(p) {
+                        Some(real) => display_path(&real),
+                        // 悬空软链：无法确认目标归属，保守拒绝。
+                        None => return Err(deny(DenyReason::OutsideRoots)),
+                    };
+                    if !self.roots.iter().any(|root| is_within(root, &real)) {
+                        return Err(deny(DenyReason::OutsideRoots));
+                    }
+                    if !std::fs::metadata(&real).map(|m| m.is_file()).unwrap_or(false) {
+                        return Err(ExecError::BadArgs(format!(
+                            "{} 不是普通文件，无法写入",
+                            p.to_string_lossy()
+                        )));
+                    }
+                    return Ok(real);
+                }
+                if !meta.is_file() {
+                    // 目录（或其它特殊文件）：明确报错，绝不尝试写。
+                    return Err(ExecError::BadArgs(format!(
+                        "{} 不是普通文件，无法写入",
+                        p.to_string_lossy()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 末级不存在 = 新建文件，这是合法路径。
+            }
+            // 权限不足或其它系统错误：按拒绝处理，不回显系统细节（防信息泄漏）。
+            Err(_) => return Err(deny(DenyReason::OutsideRoots)),
+        }
+
+        Ok(real_parent.join(
+            p.file_name()
+                .map(std::ffi::OsStr::to_os_string)
+                .unwrap_or_default(),
+        ))
+    }
+}
+
+/// 单个路径组件是否可作为**新建文件**的名字。
+///
+/// 拒绝三类（均为 Windows 语义，非 Windows 上同样拒绝以保持跨端行为一致——
+/// 同一份工具在不同平台给出不同结论，会让模型无法形成稳定预期）：
+/// - 含 NUL 字节：POSIX 与 Windows 都无法表示该文件名；
+/// - 含 `:`：Windows 上表示备用数据流（ADS），写入不会落到用户以为的文件里；
+/// - Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9，含带扩展名形态）。
+fn is_writable_component(name: Option<&std::ffi::OsStr>) -> bool {
+    let name = match name {
+        Some(n) => n.to_string_lossy(),
+        // 没有末级组件（例：路径以 `..` 或根结尾）→ 不能作为文件写入目标。
+        None => return false,
+    };
+    if name.is_empty() || name.contains('\0') || name.contains(':') {
+        return false;
+    }
+    // 保留名判定用「第一个点之前的部分」，`CON.txt` 在 Windows 上同样被解释成设备。
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    !RESERVED.contains(&stem.as_str())
 }
 
 /// 审计结果分类。用枚举而非错误串，便于本地日志聚合。
@@ -259,8 +639,22 @@ impl<E: Executor> Executor for Guarded<E> {
 
         // ② 参数路径闸：任何一个路径越界就整体拒绝，**inner 根本不会被调用**。
         // 这是「先校验、后执行」与「边做边查」的分界线：后者已经在磁盘上留下了痕迹。
+        //
+        // 📌 2026-12（阶段 A）：这里必须用 `check_path_input` 而**不是** `check_path`。
+        // 服务端提示词承诺「文件工具的相对路径以会话工作区为根」
+        // （harness_go/internal/service/system_prompt.go），模型传 `.` / `src` 是合规行为；
+        // 而 `check_path` 的闸 2 要求绝对路径，会让每一次端侧调用都死在参数预校验上，
+        // 报出 `fs.path_denied: 必须提供绝对路径`。各 executor（fs.rs / fs_read.rs /
+        // fs_edit.rs / fs_glob.rs / fs_grep.rs）与 workspace_invoke.rs 早已改用
+        // `check_path_input`，本层是唯一的漏网点 —— 口径必须一致。
+        //
+        // 🔒 这不扩大授权：`check_path_input = absolutize + check_path`，而 `absolutize`
+        // 只把相对路径拼到白名单首根上**构造候选路径**，自身不做任何安全判定；三闸
+        // （DotDot / 绝对路径 / 组件级归属）随后全跑，`..` 仍在拼接前被拒。
+        // 另外本层**不消费返回值**（只判 Err），归一后的真实路径由 inner 自己再过一次闸
+        // 并拿去 IO，因此「预校验放行的路径」与「实际访问的路径」不会出现两个版本。
         for p in Self::collect_path_args(args) {
-            if let Err(e) = self.policy.check_path(&p) {
+            if let Err(e) = self.policy.check_path_input(&p) {
                 self.audit.record(AuditEvent {
                     tool_event_id: ctx.tool_event_id.clone(),
                     tool_name: tool.to_string(),
@@ -440,6 +834,247 @@ mod tests {
         let policy = policy_for(tmp.path());
         let err = policy.check_path(Path::new("relative/dir")).unwrap_err();
         assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        // 方案 B：这条路径必须是 NotAbsolute 档，而不是笼统的「不在允许的范围内」。
+        // 2026-12 的误判排查就源于两档共用一句话。
+        match err {
+            ExecError::PathDenied { reason, .. } => {
+                assert_eq!(reason, DenyReason::NotAbsolute, "相对路径应报 NotAbsolute")
+            }
+            other => panic!("期望 PathDenied，得到 {other:?}"),
+        }
+    }
+
+    // ============ 方案 A：相对路径归一（absolutize / check_path_input） ============
+    //
+    // 背景（2026-12 实测事故）：服务端提示词承诺「相对路径以会话工作区为根」，
+    // 但「工具直派 task.dispatch」这条通道没做归一，于是同一份参数在服务端本地
+    // 执行成功、路由到设备端就必然被闸 2 拒绝。以下用例锁定修复后的语义。
+
+    #[test]
+    fn absolutize_resolves_relative_against_first_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        let abs = policy
+            .absolutize(Path::new("WorkSpace/Other/proj"))
+            .expect("相对路径应可归一");
+        assert!(
+            is_within(tmp.path(), &abs),
+            "归一结果必须落在白名单根内：{abs:?}"
+        );
+        assert!(abs.ends_with("proj"), "{abs:?}");
+    }
+
+    /// 复现事故现场：`check_path` 拒绝相对路径，但 `check_path_input` 能正确解析。
+    #[test]
+    fn check_path_input_accepts_relative_that_check_path_rejects() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        std::fs::create_dir(tmp.path().join("WorkSpace")).expect("mkdir");
+        let policy = policy_for(tmp.path());
+        let rel = Path::new("WorkSpace");
+
+        // 严格入口仍拒绝（既有语义不许回退）
+        assert!(policy.check_path(rel).is_err());
+        // 用户输入入口解析成功，且归一后就是「根 / WorkSpace」
+        let real = policy.check_path_input(rel).expect("相对路径应放行");
+        assert_eq!(real, display_path(&canonical(&tmp.path().join("WorkSpace")).unwrap()));
+    }
+
+    // ============ 🔴 基准链一致性（2026-12 P0：absolutize 未用 workspace_base）============
+    //
+    // 事故现场：`list_dir{"path":"."}` 返回 **C 盘根目录列表**且 status = ok（静默失真）；
+    // `read_file{"path":"go.mod"}` 报 `目录不存在：C:\go.mod`；而同一份参数下
+    // `glob` 因为走 `resolve_base` 却正确落在 `F:\WorkSpace\Other\harness_go`。
+    // 根因是「同一语义两份基准实现」。以下三条用例把口径锁死。
+
+    /// `absolutize` 的基准必须**优先** `workspace_base`，而不是白名单首根。
+    #[test]
+    fn absolutize_prefers_workspace_base_over_first_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir(&proj).expect("mkdir proj");
+        // roots 首根是 tempdir，base 是其下 proj：两者不同，能区分「用了哪一个」。
+        let policy = Arc::new(
+            Policy::new(vec![tmp.path().to_path_buf()], vec![])
+                .with_workspace_base(Some(proj.clone())),
+        );
+        let abs = policy
+            .absolutize(Path::new("go.mod"))
+            .expect("设了 base 时相对路径应可归一");
+        let want = display_path(&canonical(&proj).expect("canonical proj")).join("go.mod");
+        assert_eq!(abs, want, "必须落到 workspace_base 下而不是白名单首根下");
+        // 反向确认：确实不是首根拼接的结果
+        assert_ne!(abs, tmp.path().join("go.mod"));
+    }
+
+    /// 🔴 口径一致性回归（本缺陷的防复发核心断言）：
+    /// 同一 `Policy`、同一相对路径，`absolutize`（list_dir/read_file 走它）与
+    /// `fs_util::resolve_base`（glob/grep 走它）的结果**必须相等**。
+    /// 这两个实现一旦分叉，就是 2026-12「同一路径两个基准」事故的复发。
+    #[test]
+    fn absolutize_and_resolve_base_agree_on_same_relative_path() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir(&proj).expect("mkdir proj");
+        std::fs::write(proj.join("go.mod"), b"module x").expect("write go.mod");
+
+        // 场景 A：设了 workspace_base（服务端派发 workspace_root 的正常路径）
+        let with_base = Arc::new(
+            Policy::new(vec![tmp.path().to_path_buf()], vec![])
+                .with_workspace_base(Some(proj.clone())),
+        );
+        let rel = Path::new("go.mod");
+        // resolve_base 的入参是「显式 path 字符串」，`None` 表示「没传 path」→ 用默认基准。
+        // 这里模拟的正是「模型只给了相对路径」的场景：absolutize 拼出候选后
+        // 仍会过 check_path，而 resolve_base 直接 check_path 默认基准。
+        let by_absolutize = with_base.absolutize(rel).expect("absolutize");
+        let by_resolve_base = crate::executor::fs_util::resolve_base(&with_base, None)
+            .expect("resolve_base")
+            .join("go.mod");
+        assert_eq!(
+            by_absolutize, by_resolve_base,
+            "两条通道基准必须完全一致，否则同一相对路径会落到不同目录"
+        );
+
+        // 场景 B：未设 base（回落本金首根）—— 仍然是同一条基准链
+        let no_base = Arc::new(Policy::new(vec![proj.clone()], vec![]));
+        assert_eq!(
+            no_base.absolutize(rel).expect("absolutize"),
+            crate::executor::fs_util::resolve_base(&no_base, None)
+                .expect("resolve_base")
+                .join("go.mod"),
+            "未设 base 时两条通道仍须一致（都回落首根）"
+        );
+    }
+
+    /// 🔴 fail-closed 兜底：无 `workspace_base` 且白名单首根就是**盘符根**时，
+    /// 相对路径必须被拒（`RecursiveTooBroad`），**绝不**返回 `C:\xxx`。
+    ///
+    /// 静默返回 `C:\go.mod` 的后果比报错更坏：读它是假的 404，`"."` 直接列出整盘，
+    /// 写文件则把内容丢到 C 盘根下而用户毫无察觉。
+    #[test]
+    fn absolutize_rejects_relative_when_base_is_fs_root() {
+        // 取当前盘符的根层级（Windows 上是 `C:\` 之类，Unix 上是 `/`），
+        // 避免硬编码盘符在不同机器上失效。
+        let fs_root = std::env::current_dir()
+            .expect("cwd")
+            .ancestors()
+            .last()
+            .expect("root ancestor")
+            .to_path_buf();
+        assert!(
+            crate::security::paths::is_fs_root_level(&fs_root),
+            "测试前置：{fs_root:?} 应是根层级"
+        );
+
+        let policy = Arc::new(Policy::new(vec![fs_root.clone()], vec![]));
+        // 前置校验：Policy::new 的 canonicalize 没有把根丢掉（否则测不出兜底）
+        assert_eq!(
+            policy.roots().first().map(|p| p.as_path()),
+            Some(fs_root.as_path()),
+            "根必须被保留，否则本用例退化为 EmptyRoots"
+        );
+
+        for rel in [".", "go.mod", "web/package.json"] {
+            let err = policy
+                .absolutize(Path::new(rel))
+                .expect_err("基准是盘符根时必须 fail-closed");
+            match err {
+                ExecError::PathDenied { reason, .. } => {
+                    assert_eq!(
+                        reason,
+                        DenyReason::RecursiveTooBroad,
+                        "{rel} 应报 RecursiveTooBroad"
+                    )
+                }
+                other => panic!("{rel} 期望 PathDenied，得到 {other:?}"),
+            }
+        }
+
+        // 显式设了 base 时不受该兜底影响：配置者确实指明了起点。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let spelled = Arc::new(
+            Policy::new(vec![fs_root], vec![]).with_workspace_base(Some(tmp.path().to_path_buf())),
+        );
+        assert!(
+            spelled.absolutize(Path::new("go.mod")).is_ok(),
+            "设了 workspace_base 时相对路径必须照旧归一"
+        );
+    }
+
+    /// 🔴 安全底线：`..` 必须在**拼接之前**拒绝，否则 `root.join("../../etc")`
+    /// 归一后看起来就是个普通路径，穿越意图再也看不出来。
+    #[test]
+    fn absolutize_rejects_dotdot_before_joining() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        for evil in ["../etc", "a/../../etc", r"..\..\windows"] {
+            let err = policy.absolutize(Path::new(evil)).unwrap_err();
+            match err {
+                ExecError::PathDenied { reason, .. } => {
+                    assert_eq!(reason, DenyReason::DotDot, "{evil} 应报 DotDot")
+                }
+                other => panic!("{evil} 期望 PathDenied，得到 {other:?}"),
+            }
+            // *_input 入口同样不得放行
+            assert!(policy.check_path_input(Path::new(evil)).is_err(), "{evil}");
+        }
+    }
+
+    /// 🔴 安全底线：相对路径归一的基准是**白名单根**，因此无法借此逃出白名单。
+    /// 绝对路径仍走原闸门，越界照样拒绝。
+    #[test]
+    fn check_path_input_still_rejects_absolute_outside_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let policy = policy_for(tmp.path());
+        let err = policy
+            .check_path_input(outside.path())
+            .expect_err("根外绝对路径必须拒绝");
+        match err {
+            ExecError::PathDenied { reason, .. } => {
+                assert_eq!(reason, DenyReason::OutsideRoots, "越界应报 OutsideRoots")
+            }
+            other => panic!("期望 PathDenied，得到 {other:?}"),
+        }
+    }
+
+    /// 白名单为空时：相对路径不能凭空猜基准，必须报 EmptyRoots/NotAbsolute，
+    /// 而不是「当前目录」——那会把内容写到用户没指定的地方。
+    #[test]
+    fn absolutize_without_roots_refuses_to_guess() {
+        let policy = Policy::new(vec![], vec![]);
+        let err = policy.absolutize(Path::new("a/b")).unwrap_err();
+        match err {
+            ExecError::PathDenied { reason, .. } => assert_eq!(reason, DenyReason::NotAbsolute),
+            other => panic!("期望 PathDenied，得到 {other:?}"),
+        }
+        // 绝对路径在无根时由后续闸门以 EmptyRoots 拒绝。
+        // 注意必须用**真正绝对**的形态：Windows 下 `/tmp/x` 没有盘符，`is_absolute()`
+        // 返回 false，会走进上面的相对分支（这正是平台差异，不是缺陷）。
+        let abs_probe = std::env::temp_dir().join("harness-abs-probe");
+        let abs_err = policy.check_path_input(&abs_probe).unwrap_err();
+        match abs_err {
+            ExecError::PathDenied { reason, .. } => assert_eq!(reason, DenyReason::EmptyRoots),
+            other => panic!("期望 PathDenied，得到 {other:?}"),
+        }
+    }
+
+    /// 写路径同样支持相对路径归一（能力代理写 `.harness/memory/...` 依赖它）。
+    #[test]
+    fn check_path_for_write_input_accepts_relative() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        // 写闸门要求**父目录已存在**（末级允许不存在），故先建 sub。
+        std::fs::create_dir(tmp.path().join("sub")).expect("mkdir");
+        let policy = policy_for(tmp.path());
+        let real = policy
+            .check_path_for_write_input(Path::new("sub/new.txt"))
+            .expect("根内相对写路径应放行");
+        assert!(is_within(tmp.path(), &real), "{real:?}");
+        assert!(real.ends_with("new.txt"), "{real:?}");
+        // 但穿越仍拒
+        assert!(policy
+            .check_path_for_write_input(Path::new("../escape.txt"))
+            .is_err());
     }
 
     #[test]
@@ -465,6 +1100,169 @@ mod tests {
         let policy = policy_for(&root);
         assert!(policy.check_path(&root).is_ok());
         assert!(policy.check_path(&evil).is_err(), "work-evil 不该被放行");
+    }
+
+    // ============ check_path_for_write（写入面专用闸门）============
+    //
+    // 核心差异：`check_path` 要求路径已存在，本闸门允许**末级不存在**（新建文件），
+    // 但要求父目录存在且在根内。以下用例逐条钉死这个差异带来的每个风险点。
+
+    #[test]
+    fn write_allows_new_file_in_existing_dir() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).expect("mkdir");
+        let policy = policy_for(tmp.path());
+        let target = sub.join("new.txt");
+        let got = policy.check_path_for_write(&target).expect("新建文件应放行");
+        assert!(got.ends_with("new.txt"), "{got:?}");
+        assert!(is_within(tmp.path(), &got));
+    }
+
+    #[test]
+    fn write_allows_overwriting_existing_file() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let file = tmp.path().join("a.txt");
+        std::fs::write(&file, b"old").expect("write");
+        let policy = policy_for(tmp.path());
+        let got = policy.check_path_for_write(&file).expect("覆盖应放行");
+        assert!(got.ends_with("a.txt"), "{got:?}");
+    }
+
+    #[test]
+    fn write_allows_file_directly_under_root() {
+        // `parent()` 对「根下直接子项」返回的正是根本身，这条防止把根判成越界。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        assert!(policy.check_path_for_write(&tmp.path().join("x.txt")).is_ok());
+    }
+
+    #[test]
+    fn write_rejects_missing_parent_dir() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        let err = policy
+            .check_path_for_write(&tmp.path().join("nope").join("a.txt"))
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecError::PathNotFound { .. }),
+            "父目录不存在应为 NotFound（用户打错路径），而非 Denied：{err:?}"
+        );
+    }
+
+    #[test]
+    fn write_rejects_dotdot_segment() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        let evil = tmp.path().join("a").join("..").join("x.txt");
+        let err = policy.check_path_for_write(&evil).unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn write_rejects_relative_path() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        let err = policy
+            .check_path_for_write(Path::new("relative/a.txt"))
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn write_rejects_target_outside_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let other = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        let policy = policy_for(&root);
+        let err = policy
+            .check_path_for_write(&other.join("a.txt"))
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn write_rejects_prefix_lookalike_sibling() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let evil = tmp.path().join("work-evil");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&evil).expect("mkdir evil");
+        let policy = policy_for(&root);
+        assert!(
+            policy
+                .check_path_for_write(&evil.join("a.txt"))
+                .is_err(),
+            "work-evil 下的文件不该被放行"
+        );
+    }
+
+    #[test]
+    fn write_rejects_directory_as_target() {
+        // 目标已存在但它是目录 → 必须明确报错（BadArgs），不能尝试写入。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let dir = tmp.path().join("adir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let policy = policy_for(tmp.path());
+        let err = policy.check_path_for_write(&dir).unwrap_err();
+        assert!(matches!(err, ExecError::BadArgs(_)), "{err:?}");
+    }
+
+    #[test]
+    fn write_rejects_reserved_device_name() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        for name in ["CON", "NUL", "con.txt", "COM1", "lpt9.log"] {
+            let err = policy
+                .check_path_for_write(&tmp.path().join(name))
+                .unwrap_err();
+            assert!(
+                matches!(err, ExecError::PathDenied { .. }),
+                "Windows 保留名 {name} 应被拒绝：{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_rejects_ads_colon() {
+        // `a.txt:stream` 在 Windows 上是备用数据流，写入不会落到用户以为的文件里。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        let err = policy
+            .check_path_for_write(&tmp.path().join("a.txt:evil"))
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn write_rejects_empty_roots() {
+        // 失败即关闭：白名单为空时一切写入都被拒绝。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = Arc::new(Policy::new(Vec::new(), Vec::new()));
+        let err = policy
+            .check_path_for_write(&tmp.path().join("a.txt"))
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_rejects_symlink_escaping_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let target = outside.join("secret.txt");
+        std::fs::write(&target, b"s").expect("write");
+        // 根内建一个指向根外的软链，写入它等于写到根外。
+        let link = root.join("escape.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let policy = policy_for(&root);
+        let err = policy.check_path_for_write(&link).unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
     }
 
     #[cfg(windows)]
@@ -674,5 +1472,167 @@ mod tests {
             .expect_err("已过期");
         assert_eq!(err, ExecError::Timeout);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // ========================================================================
+    // 阶段 A/B（2026-12）：Guarded 参数闸容忍相对路径 + workspace_base 不并入 roots
+    // ========================================================================
+
+    /// 阶段 A 的核心回归：Guarded 层收到相对路径 `.` 时参数闸**必须放行**，inner 要被调到。
+    ///
+    /// 改造前这里调 `check_path`，闸 2 会让每次端侧调用都死在
+    /// `fs.path_denied: 必须提供绝对路径（设备未配置可拼接的工作区根）`，
+    /// 而服务端提示词明确承诺「相对路径以会话工作区为根」。
+    #[tokio::test]
+    async fn guarded_allows_dot_relative_path_and_calls_inner() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (fake, calls, seen) = FakeExecutor::new();
+        let guarded = Guarded::new(
+            fake,
+            policy_for(tmp.path()),
+            Arc::new(NullAuditSink), // 审计细节由既有用例覆盖
+        );
+
+        let args = json!({ "path": "." });
+        guarded
+            .execute(&ctx(), &args, &NoopSink)
+            .await
+            .expect("相对路径 `.` 必须放行（服务端承诺相对路径以工作区为根）");
+
+        // 核心断言：inner 被真正调用过，拿到的是原始参数（Guarded 只校验不消费返回值）
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(seen.lock().expect("lock").as_slice(), &[args]);
+    }
+
+    /// 阶段 A：容忍相对路径**不等于**容忍穿越 —— `..` 仍在 `absolutize` 处被拒，
+    /// 且绝不能因为「拼到根上就看起来合法」而被抹平。
+    #[tokio::test]
+    async fn guarded_rejects_dotdot_relative_before_joining() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (fake, calls, _seen) = FakeExecutor::new();
+        let guarded = Guarded::new(fake, policy_for(tmp.path()), Arc::new(NullAuditSink));
+
+        let err = guarded
+            .execute(&ctx(), &json!({ "path": "../etc" }), &NoopSink)
+            .await
+            .expect_err("含 .. 的相对路径必须被拒");
+
+        match err {
+            ExecError::PathDenied { reason, .. } => {
+                assert_eq!(reason, DenyReason::DotDot, "必须在拼接前按 DotDot 拒绝")
+            }
+            other => panic!("应是 PathDenied，实际 {other:?}"),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "越界时 inner 不得被调用");
+    }
+
+    /// 阶段 B 红线：`workspace_base` **绝不**并入 roots 白名单。
+    ///
+    /// 二者熔为一处等于「一次任务派发就扩大整机授权」：base 只该是递归检索的默认起点，
+    /// 落在 roots 之外的 base 必须**依然**过不了三闸。
+    #[test]
+    fn workspace_base_never_enters_roots_allowlist() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let policy = Policy::new(vec![root.clone()], Vec::new())
+            .with_workspace_base(Some(outside.clone()));
+
+        // 1) roots 长度不变：base 没有混进授权集合
+        assert_eq!(policy.roots().len(), 1, "base 不得被 push 进 roots");
+        assert!(is_within(&root, &policy.roots()[0]));
+        // 2) base 以 canonical 形态被保存（与 roots 同口径）
+        let expect = display_path(&canonical(&outside).expect("canonical"));
+        assert_eq!(policy.workspace_base(), Some(expect), "base 应以 canonical 形态被保存");
+        // 3) 但直接访问 base 仍被三闸拒 —— 证明没有扩大授权
+        let err = policy.check_path(&outside).unwrap_err();
+        match err {
+            ExecError::PathDenied { reason, .. } => {
+                assert_eq!(reason, DenyReason::OutsideRoots)
+            }
+            other => panic!("应是 OutsideRoots，实际 {other:?}"),
+        }
+    }
+
+    /// 阶段 B：无法 canonicalize 的 base 必须**丢弃**（fail-closed），
+    /// 绝不把不可解析路径当基准 —— 其后 `resolve_base` 自然回落到 roots 首根。
+    #[test]
+    fn unparseable_workspace_base_is_dropped() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let ghost = tmp.path().join("does-not-exist");
+        let policy = Policy::new(vec![tmp.path().to_path_buf()], Vec::new())
+            .with_workspace_base(Some(ghost));
+        assert!(
+            policy.workspace_base().is_none(),
+            "不可解析的 base 必须被丢弃（否则等于让猜测决定扫描范围）"
+        );
+    }
+
+    /// 阶段 C（2026-12）：`set_workspace_base` 与 `with_workspace_base` **语义一致**
+    /// （同样的 canonical 化、同样的 fail-closed），且对**同一个 `Arc` 实例的所有持有者**
+    /// 立即可见 —— 这正是 Router 能在每次派发热更默认扫描起点的前提。
+    #[test]
+    fn set_workspace_base_hot_updates_all_shared_holders() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::create_dir_all(&a).expect("mkdir a");
+        std::fs::create_dir_all(&b).expect("mkdir b");
+
+        let policy = Arc::new(Policy::new(vec![a.clone(), b.clone()], Vec::new()));
+        // 模拟 executor / Guarded 各自捕获一份 Arc（它们指向同一实例）
+        let captured = Arc::clone(&policy);
+        assert!(captured.workspace_base().is_none());
+
+        policy.set_workspace_base(Some(b.clone()));
+        let expect_b = display_path(&canonical(&b).expect("canonical"));
+        assert_eq!(
+            captured.workspace_base(),
+            Some(expect_b),
+            "热更必须对本 Arc 的所有持有者可见（派生新 Policy 做不到这一点）"
+        );
+
+        // 再设一个不可解析的值 → 丢弃（fail-closed），不是 panic 也不是保留旧值
+        policy.set_workspace_base(Some(tmp.path().join("ghost")));
+        assert!(
+            captured.workspace_base().is_none(),
+            "不可解析时必须回落到『未设置』而不是保留上一个值"
+        );
+
+        // 显式清空
+        policy.set_workspace_base(Some(a.clone()));
+        policy.set_workspace_base(None);
+        assert!(captured.workspace_base().is_none());
+
+        // 🔴 全程不动 roots：base 永远不是授权
+        assert_eq!(policy.roots().len(), 2);
+    }
+
+    /// 阶段 C：`Policy::clone()` 是**近似值语义** —— 克隆体拿到当时的 base，
+    /// 此后与源**互不影响**。若这条挂了，说明 `workspace_base` 的 `Arc` 被浅拷贝，
+    /// 一处热更会静默波及另一处，属于最难排查的一类 bug。
+    #[test]
+    fn cloned_policy_does_not_share_workspace_base() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::create_dir_all(&a).expect("mkdir a");
+        std::fs::create_dir_all(&b).expect("mkdir b");
+
+        let src = Policy::new(vec![a.clone(), b.clone()], Vec::new())
+            .with_workspace_base(Some(a.clone()));
+        let cloned = src.clone();
+        assert_eq!(cloned.workspace_base(), src.workspace_base(), "克隆时应带上当时的 base");
+
+        // 改源不影响克隆体
+        src.set_workspace_base(Some(b.clone()));
+        assert_eq!(
+            cloned.workspace_base(),
+            Some(display_path(&canonical(&a).expect("canonical"))),
+            "克隆体不得跟随源的后续热更（否则是隐式别名）"
+        );
     }
 }

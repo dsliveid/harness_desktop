@@ -547,6 +547,7 @@ mod tests {
     fn exec_error_mapping_uses_protocol_constants() {
         let denied = map_exec_error(&ExecError::PathDenied {
             path: "x".to_string(),
+            reason: hd_core::DenyReason::OutsideRoots,
         });
         assert_eq!(denied.0, "fs.path_denied");
         let notfound = map_exec_error(&ExecError::PathNotFound {

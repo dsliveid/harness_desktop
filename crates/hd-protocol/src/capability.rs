@@ -31,6 +31,14 @@ pub const WORKSPACE_LIST: &str = "workspace.list";
 /// 逐字对齐 `harness_go/pkg/toolapi/spec.go:95` 的 `CapWorkspaceRead = "workspace.read"`。
 pub const WORKSPACE_READ: &str = "workspace.read";
 
+/// 工作区文件写入能力（`write_file` / `edit_file` 共用）。
+///
+/// 逐字对齐 `harness_go/pkg/toolapi/spec.go:97` 的 `CapWorkspaceWrite = "workspace.write"`。
+///
+/// ⚠️ 申报该能力会让 `capabilities_hash` 变化（属**预期**）：服务端 `toolview.go`
+/// 的已装清单缓存按 hash 失效，正是靠这次变化才能看到新工具。
+pub const WORKSPACE_WRITE: &str = "workspace.write";
+
 /// 本地工具名 → 对外申报的能力名。
 ///
 /// 返回 `None` 表示「该工具不对外申报」。**这是唯一的映射入口**：新增需要申报的工具
@@ -46,6 +54,9 @@ pub fn capability_for_tool(tool: &str) -> Option<&'static str> {
         "list_dir" => Some(WORKSPACE_LIST),
         // 端侧把整个文件原文回传给模型 → 语义上就是 workspace.read
         "read_file" | "file_outline" => Some(WORKSPACE_READ),
+        // 写入面两个工具都真实改动磁盘内容 → workspace.write。
+        // 服务端常量已存在（`pkg/toolapi/spec.go:97`），非自造。
+        "write_file" | "edit_file" => Some(WORKSPACE_WRITE),
         // glob / grep 只返回路径与命中行，不整文件外传，且服务端词汇表没有
         // workspace.search 这类常量（禁止自造），故不申报协议能力 ——
         // 它们仍会出现在 plugin:tool: 已装清单里（服务端据此投影安装态）。
@@ -67,6 +78,14 @@ mod tests {
         assert_eq!(capability_for_tool("read_file"), Some(WORKSPACE_READ));
         assert_eq!(capability_for_tool("file_outline"), Some(WORKSPACE_READ));
         assert_eq!(WORKSPACE_READ, "workspace.read");
+    }
+
+    #[test]
+    fn write_tools_map_to_workspace_write() {
+        // 写入面申报 workspace.write，服务端常量见 pkg/toolapi/spec.go:97
+        assert_eq!(capability_for_tool("write_file"), Some(WORKSPACE_WRITE));
+        assert_eq!(capability_for_tool("edit_file"), Some(WORKSPACE_WRITE));
+        assert_eq!(WORKSPACE_WRITE, "workspace.write");
     }
 
     #[test]

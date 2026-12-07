@@ -12,11 +12,13 @@
 //!   由 router 取小（executor 无权给自己放宽）。
 
 pub mod fs;
+pub mod fs_edit;
 pub mod fs_glob;
 pub mod fs_grep;
 pub mod fs_outline;
 pub mod fs_read;
 pub mod fs_util;
+pub mod fs_write;
 
 use std::time::{Duration, Instant};
 
@@ -145,6 +147,75 @@ impl From<serde_json::Value> for ExecOutput {
     }
 }
 
+/// 路径被拒的**具体原因**（方案 B，2026-12）。
+///
+/// ## 为什么必须分档
+///
+/// 改造前四种完全不同的原因共用一句「该目录不在允许的范围内」，实测导致了一次
+/// **误判排查**：真实原因是「传了相对路径」（闸 2），文案却把人引向「去查白名单
+/// 配置 / fs_roots」，查了半天也查不出问题。
+///
+/// ## 铁律：分档只影响**人读文案**，不改变任何跨端契约
+///
+/// [`ExecError::apperr_code`] 对本枚举的**全部**取值一律返回 `fs.path_denied`，
+/// [`ExecError::kind`] 一律返回 `path_denied`。前端的分档逻辑（如
+/// `isRetryableFsError`、目录选择器的 5 档 `FsErrorHint`）以 **code** 为判据，
+/// 因此本枚举新增取值（如 2026-12 的 [`DenyReason::RecursiveTooBroad`]）**不会**
+/// 让任何前端分支漂移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    /// 原始输入含 `..` 段（穿越意图，必须在归一之前拒绝）。
+    DotDot,
+    /// 是相对路径，且没有任何白名单根可供拼接（无法确定它的真实位置）。
+    NotAbsolute,
+    /// 白名单为空（fail-closed：拒绝一切路径访问）。
+    EmptyRoots,
+    /// 归一后的真实路径不落在任何白名单根内（真正的「越界」）。
+    OutsideRoots,
+    /// 未指定起始目录且默认基准就是**文件系统根层级**（盘符根），递归扫描范围过大。
+    ///
+    /// 与 [`Self::OutsideRoots`] 同档（`fs.path_denied` / `path_denied`）：它不是越权，
+    /// 而是「这次检索注定跑不完」。给可行动文案（指定起始目录），
+    /// 而不是让它跑满 30s 再报一条不可解释的 `timeout`。
+    RecursiveTooBroad,
+}
+
+impl DenyReason {
+    /// 人读文案（**不含**路径本身，路径由 `ExecError` 的 Display 统一拼接）。
+    ///
+    /// ⚠️ `OutsideRoots` 的文案必须与改造前逐字一致：`hd-runner/src/router.rs:615`
+    /// 有既有断言 `out.error.contains("不在允许的范围内")`，改动它会打破跨端可读性约定。
+    pub fn text(self) -> &'static str {
+        match self {
+            DenyReason::DotDot => "路径不允许包含上级目录引用（..）",
+            DenyReason::NotAbsolute => "必须提供绝对路径（设备未配置可拼接的工作区根）",
+            DenyReason::EmptyRoots => "设备未配置任何工作区根目录，拒绝一切路径访问",
+            DenyReason::OutsideRoots => "该目录不在允许的范围内",
+            // 文案必须**可行动**：告诉模型下一步怎么做，而不是解释我们为什么拒绝。
+            DenyReason::RecursiveTooBroad => {
+                "未指定起始目录且默认基准为文件系统根，递归扫描范围过大已拒绝；请在参数中指定起始目录后重试"
+            }
+        }
+    }
+
+    /// 稳定分类名，供日志与审计使用（不随中文文案调整变化）。
+    pub fn kind(self) -> &'static str {
+        match self {
+            DenyReason::DotDot => "dotdot",
+            DenyReason::NotAbsolute => "not_absolute",
+            DenyReason::EmptyRoots => "empty_roots",
+            DenyReason::OutsideRoots => "outside_roots",
+            DenyReason::RecursiveTooBroad => "recursive_too_broad",
+        }
+    }
+}
+
+impl std::fmt::Display for DenyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
+
 /// 执行失败原因。
 ///
 /// 文案与错误码对齐服务端 `harness_go/internal/apperr/apperr.go:82-84` 的
@@ -153,8 +224,12 @@ impl From<serde_json::Value> for ExecOutput {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExecError {
     /// 路径越界/含穿越段/不在白名单：一律按「拒绝」处理，不回显系统细节。
-    #[error("该目录不在允许的范围内：{path}")]
-    PathDenied { path: String },
+    ///
+    /// `reason` 只决定**前半句文案**（见 [`DenyReason::text`]）；拼出来的完整文案形如
+    /// 「该目录不在允许的范围内：C:\x」（`OutsideRoots`）或
+    /// 「路径不允许包含上级目录引用（..）：../x」（`DotDot`）。
+    #[error("{reason}：{path}")]
+    PathDenied { path: String, reason: DenyReason },
 
     /// 路径不存在（404 语义）。与 PathDenied 分开，前端才能区分「没权限」和「打错了」。
     #[error("目录不存在：{path}")]
@@ -277,10 +352,57 @@ mod tests {
 
     #[test]
     fn exec_error_maps_only_path_codes() {
-        assert_eq!(
-            ExecError::PathDenied { path: "x".into() }.apperr_code(),
-            Some("fs.path_denied")
-        );
+        // 方案 B 的跨端契约不变量：**所有 reason 必须映射到同一个错误码**。
+        // 一旦有人在这里按 reason 分支返回不同 code，前端的分档逻辑就会漂移
+        // （目录选择器按 code 判是否可重试、是否提示升级桌面端）。
+        for reason in [
+            DenyReason::DotDot,
+            DenyReason::NotAbsolute,
+            DenyReason::EmptyRoots,
+            DenyReason::OutsideRoots,
+            DenyReason::RecursiveTooBroad,
+        ] {
+            let e = ExecError::PathDenied {
+                path: "x".into(),
+                reason,
+            };
+            assert_eq!(
+                e.apperr_code(),
+                Some("fs.path_denied"),
+                "reason={reason:?} 必须仍映射到 fs.path_denied"
+            );
+            // kind() 是日志/审计用的稳定分类名，同样不得因分档而变化。
+            assert_eq!(e.kind(), "path_denied", "reason={reason:?} 的 kind 不得变化");
+            // 文案必须带上路径，且各档互不相同（这正是本次改造的目的）。
+            let text = e.to_string();
+            assert!(text.contains('x'), "文案必须含路径：{text}");
+        }
+        // 各档文案必须彼此可区分，否则「分档」等于没做。
+        let texts: Vec<String> = [
+            DenyReason::DotDot,
+            DenyReason::NotAbsolute,
+            DenyReason::EmptyRoots,
+            DenyReason::OutsideRoots,
+            DenyReason::RecursiveTooBroad,
+        ]
+        .iter()
+        .map(|r| {
+            ExecError::PathDenied {
+                path: "p".into(),
+                reason: *r,
+            }
+            .to_string()
+        })
+        .collect();
+        for i in 0..texts.len() {
+            for j in (i + 1)..texts.len() {
+                assert_ne!(texts[i], texts[j], "两档拒绝文案不得相同：{texts:?}");
+            }
+        }
+        // OutsideRoots 的文案必须与改造前逐字一致 —— hd-runner/router.rs 有
+        // `contains("不在允许的范围内")` 的既有断言。
+        assert!(texts[3].contains("不在允许的范围内"), "{}", texts[3]);
+
         assert_eq!(
             ExecError::PathNotFound { path: "x".into() }.apperr_code(),
             Some("fs.path_not_found")

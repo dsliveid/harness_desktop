@@ -191,7 +191,7 @@ impl Executor for ReadFileExecutor {
         //    PathNotFound（不存在），前端才能区分「没权限」与「打错了」。
         //    executor 自己再校验一次而不是只依赖 Guarded：本工具可能被单独装配
         //    （CLI / 单测），安全判定不能依赖「调用方一定先调过 Guarded」的约定。
-        let real = self.policy.check_path(&raw_path)?;
+        let real = self.policy.check_path_input(&raw_path)?;
         let shown = fs_util::shown(&real);
 
         // 🔴 措施②③④：大小截断（行边界） / NUL 拒绝 / UTF-8 严格校验
@@ -225,7 +225,7 @@ pub async fn read_checked(
     policy: &Policy,
     raw_path: &str,
 ) -> Result<(PathBuf, String, bool), ExecError> {
-    let real = policy.check_path(Path::new(raw_path))?;
+    let real = policy.check_path_input(Path::new(raw_path))?;
     let shown = fs_util::shown(&real);
     let (text, truncated) = fs_util::read_text_file(&real, &shown).await?;
     Ok((shown, text, truncated))

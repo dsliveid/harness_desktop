@@ -51,6 +51,18 @@ pub enum MessageType {
     /// 端→服：目录列举结果（L1）。信封 `id` 必须逐字回显请求的 `id`。
     #[serde(rename = "fs.list.result")]
     FsListResult,
+    /// 服→端：工作区能力原语调用（能力代理，2026-12）。
+    ///
+    /// 🔴 **不是任务帧**：它是工具**内部**的实现细节（一次 `record_memory`
+    /// 可能触发多次原语调用），若走任务族会让一次工具调用产生多条
+    /// `tool_event` 审计记录、重复套用权限判定、并向前端泄漏内部调用进度。
+    ///
+    /// 服务端真源：`harness_go/internal/device/protocol.go` 的 `MsgWorkspaceInvoke`。
+    #[serde(rename = "workspace.invoke")]
+    WorkspaceInvoke,
+    /// 端→服：能力原语调用结果。信封 `id` 必须逐字回显请求的 `id`。
+    #[serde(rename = "workspace.invoke.result")]
+    WorkspaceInvokeResult,
     /// 未知帧类型（服务端新增、本端未实现）。调用方应静默丢弃。
     #[serde(other)]
     Unknown,
@@ -59,11 +71,13 @@ pub enum MessageType {
 impl MessageType {
     /// 是否为任务派发族（供路由分流）。
     ///
-    /// 🔴 `FsList` / `FsListResult` **必须永远不在此列**。这是一条**类型级**保证：
-    /// 目录浏览（工作区目录选择器）是 L1 旁路查询，不产生 `tool_event`、不落库、
-    /// 不进幂等缓存、不参与任务并发池。历史事故：端侧把 `fs.list` 当未知帧静默丢弃，
-    /// web 端每次打开目录选择器都要空等 3 秒超时。若把它们加进本判定，就会出现
-    /// 「点一下目录 = 生成一条工具事件」的语义污染，故此处刻意排除并在测试里锁死。
+    /// 🔴 `FsList` / `FsListResult` / `WorkspaceInvoke` / `WorkspaceInvokeResult`
+    /// **必须永远不在此列**。这是一条**类型级**保证：
+    /// 目录浏览（工作区目录选择器）与能力原语（工具内部读写）都是旁路查询，
+    /// 不产生 `tool_event`、不落库、不进幂等缓存、不参与任务并发池。
+    /// 历史事故：端侧把 `fs.list` 当未知帧静默丢弃，web 端每次打开目录选择器
+    /// 都要空等 3 秒超时。若把它们加进本判定，就会出现「点一下目录 = 生成一条
+    /// 工具事件」的语义污染，故此处刻意排除并在测试里锁死。
     pub fn is_task_frame(&self) -> bool {
         matches!(
             self,
@@ -90,6 +104,8 @@ impl MessageType {
             MessageType::LeaseRevoked => "lease.revoked",
             MessageType::FsList => "fs.list",
             MessageType::FsListResult => "fs.list.result",
+            MessageType::WorkspaceInvoke => "workspace.invoke",
+            MessageType::WorkspaceInvokeResult => "workspace.invoke.result",
             MessageType::Unknown => "",
         }
     }

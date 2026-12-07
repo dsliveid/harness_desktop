@@ -18,7 +18,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
+use crate::executor::{
+    DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink,
+};
 use crate::security::guard::Policy;
 use crate::security::paths::display_path;
 
@@ -110,7 +112,9 @@ pub async fn list_dirs(
 
     // 走闸门：这里再校验一次，不是重复劳动——executor 可能被单独装配到别处（单测、CLI），
     // 安全判定不能依赖「调用方一定先调过 Guarded」这种口头约定。
-    let real = policy.check_path(target)?;
+    // `check_path_input`：先做相对路径归一（以白名单首根为基准），再过三闸 ——
+    // 目录选择器允许用户在设备上相对浏览（与服务端 fs/dirs 口径一致）。
+    let real = policy.check_path_input(target)?;
 
     let mut entries = tokio::fs::read_dir(&real).await.map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -121,6 +125,7 @@ pub async fn list_dirs(
             // 无权限按「拒绝」上报，避免把「存在但不可读」泄漏成可枚举的信息
             ExecError::PathDenied {
                 path: target.to_string_lossy().into_owned(),
+                reason: DenyReason::OutsideRoots,
             }
         } else {
             ExecError::Io(e.to_string())

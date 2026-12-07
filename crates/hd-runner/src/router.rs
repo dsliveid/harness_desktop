@@ -141,6 +141,48 @@ impl Router {
         &self.policy
     }
 
+    /// 把服务端随任务下发的「会话工作区根」应用到 `Policy` 的默认扫描起点（阶段 C，2026-12）。
+    ///
+    /// ## 为什么是「就地热更」而不是「派生一份新 Policy」
+    ///
+    /// `glob`/`grep` 等 executor 在 [`crate::cli::build_tool_router`] 里就把
+    /// `Arc<Policy>` 克隆进了自己，`Guarded` 也各持一份。**派生新 Policy 不会被它们的
+    /// 既有 `Arc` 看到，改了等于没改**（这是本方案唯一可行的原因，不是风格偏好）。
+    /// 因此 base 保存在 `Arc<RwLock<..>>` 里，这里改的是所有持有者共享的**同一实例**。
+    ///
+    /// ## 空值 = 不做任何事
+    ///
+    /// 旧服务端不发该字段（解析为空串）。此时**必须**保持旧行为（回落到 `roots` 首根），
+    /// 而不是把「没设」写成「设成 None」—— 后者会悄悄清掉宿主经 `reload_policy`
+    /// 配置好的初始 base。
+    ///
+    /// ## 红线
+    ///
+    /// 🔴 只写 `workspace_base`，**绝不**碰 `roots`：base 不是授权，落在 roots 外的 base
+    /// 依旧过不了三闸（由 `hd_core::Policy::check_path` 保证）。
+    pub fn apply_workspace_root(&self, raw: &str) {
+        if raw.is_empty() {
+            // 静默：这是旧服务端的常态，每任务打一条日志只会把真问题淹掉。
+            return;
+        }
+        debug!(workspace_root = raw, "收到会话工作区根，开始应用到默认扫描起点");
+        self.policy
+            .set_workspace_base(Some(std::path::PathBuf::from(raw)));
+        // canonicalize 失败的 warn 在 hd-core 内部（唯一口径）。这里补一条**端侧视角**的
+        // 观测：调用方需能分辨「服务端给了值但被丢弃」与「服务端根本没给」。
+        if self.policy.workspace_base().is_none() {
+            warn!(
+                workspace_root = raw,
+                "workspace_root 无法解析，已丢弃：本次沿用白名单首根作为默认扫描起点"
+            );
+        } else {
+            debug!(
+                workspace_base = ?self.policy.workspace_base(),
+                "已应用 workspace_root 作为默认扫描起点"
+            );
+        }
+    }
+
     /// 幂等缓存（供巡检任务定期 `sweep`，以及测试断言）。
     pub fn store(&self) -> &Arc<IdempotStore> {
         &self.store
@@ -247,12 +289,19 @@ impl Router {
             );
         };
 
-        // ④ 执行。args 为 None 时传 Null：executor 一律按「字段缺失」处理，
+        // ④ 执行前把「会话工作区根」落到策略上（阶段 C，2026-12）。
+        //
+        // 位置刻意放在查表**之后**：未注册工具/已过期这两种分支不会执行任何工具，
+        // 也就没必要改动全局的默认扫描起点（避免「一次失败派发污染后续任务的基准」）。
+        // 放在执行之前是必须的：`glob`/`grep` 正是在 `execute` 内部解析默认基准。
+        self.apply_workspace_root(&payload.workspace_root);
+
+        // ⑤ 执行。args 为 None 时传 Null：executor 一律按「字段缺失」处理，
         // 不让「没有参数」被误读成「参数是空字符串」。
         let args = payload.args.clone().unwrap_or(serde_json::Value::Null);
         let outcome = tool.execute(&ctx, &args, sink).await;
 
-        // ⑤ 终态回写缓存 + 组装结果。只有**真正执行过**的终态才进缓存
+        // ⑥ 终态回写缓存 + 组装结果。只有**真正执行过**的终态才进缓存
         // （含 cancelled 这类「执行过但被叫停」），无副作用的拒绝见上面两处注释。
         let result = match outcome {
             Ok(out) => TaskResultPayload {
@@ -478,6 +527,8 @@ mod tests {
             args: Some(json!({ "max": 10 })),
             deadline: deadline_ms,
             attempt: 1,
+            // 旧服务端的形态：不带 workspace_root（阶段 C：必须照样能跑）。
+            workspace_root: String::new(),
         }
     }
 
@@ -593,6 +644,7 @@ mod tests {
             "fs.list",
             ExecError::PathDenied {
                 path: "C:\\secret".to_string(),
+                reason: hd_core::DenyReason::OutsideRoots,
             },
         );
         let mut router = Router::new(
@@ -789,5 +841,158 @@ mod tests {
         let (tool, _calls, _seen) = FakeTool::ok("fs.list");
         let g = Guarded::new(tool, allow_all_policy(), Arc::new(hd_core::NullAuditSink));
         assert_eq!(takes_guarded(g), "fs.list");
+    }
+
+    // ======================================================================
+    // 阶段 C（2026-12）：服务端下发的 workspace_root → Policy.workspace_base
+    // ======================================================================
+    //
+    // 🔴 这里刻意**不用**假 executor 断言：假 executor 只能证明「Router 把值传下去了」，
+    // 证明不了「executor 内部真正用的那份 Policy 是不是被改了」。而本方案的**唯一
+    // 正确性前提**恰恰是后者（executor 在 build_tool_router 时就捕获了自己的
+    // `Arc<Policy>`）。因此下面用真实 `GlobExecutor` 扫真实临时目录，
+    // 断言结果里的 `root` 字段 == 刚下发的 base —— 这是「改了真的生效」的物证。
+
+    /// 在 `tmp` 下造一棵小树，返回 `(tmpdir, proj, other)`；两个子目录都是白名单根。
+    fn two_root_tree() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let proj = tmp.path().join("proj");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(proj.join("deep")).expect("mkdir proj");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        std::fs::write(proj.join("deep").join("target.rs"), "fn a() {}").expect("write");
+        std::fs::write(other.join("other.rs"), "fn b() {}").expect("write");
+        (tmp, proj, other)
+    }
+
+    /// 用一个 `roots = [other, proj]`、**初始不设 base** 的 Router 派发 `glob`（不带 path），
+    /// 断言默认基准回落到 `roots` 首根（other）。
+    #[tokio::test]
+    async fn glob_without_path_falls_back_to_first_root_when_no_workspace_root() {
+        let (_tmp, proj, other) = two_root_tree();
+        let mut router = Router::new(
+            Arc::new(Policy::new(vec![other.clone(), proj.clone()], Vec::new())),
+            Arc::new(RecordingAudit::default()),
+            Arc::new(IdempotStore::with_defaults()),
+        );
+        router.register(hd_core::GlobExecutor::new(
+            Arc::clone(router.policy()),
+            hd_core::DEFAULT_GLOB_LIMIT,
+        ));
+
+        let mut p = dispatch_payload("evt-base-0", "glob", now_ms() + 10_000);
+        p.args = Some(json!({ "pattern": "**/*.rs" }));
+        let out = router.dispatch(&p, &NoopSink).await;
+
+        assert_eq!(out.status, STATUS_SUCCESS, "{}", out.error);
+        let r = out.result.expect("success 必须带 result");
+        assert_eq!(r["matches"], json!(["other.rs"]), "{r}");
+        assert!(
+            r["root"].as_str().expect("root").ends_with("other"),
+            "无 base 时必须回落 roots 首根：{r}"
+        );
+    }
+
+    /// 🔴 核心用例：派发时带上 `workspace_root`，**真实 glob** 的默认基准必须变成它。
+    ///
+    /// 这一条同时否证了「派生一份新 Policy」的备选方案 —— 若那样做，glob executor 内部
+    /// 的 `Arc<Policy>` 仍是旧的，扫描起点不会变，本断言就会失败。
+    #[tokio::test]
+    async fn dispatch_applies_workspace_root_to_glob_default_base() {
+        let (_tmp, proj, other) = two_root_tree();
+        let mut router = Router::new(
+            Arc::new(Policy::new(vec![other.clone(), proj.clone()], Vec::new())),
+            Arc::new(RecordingAudit::default()),
+            Arc::new(IdempotStore::with_defaults()),
+        );
+        router.register(hd_core::GlobExecutor::new(
+            Arc::clone(router.policy()),
+            hd_core::DEFAULT_GLOB_LIMIT,
+        ));
+
+        let mut p = dispatch_payload("evt-base-1", "glob", now_ms() + 10_000);
+        p.args = Some(json!({ "pattern": "**/*.rs" }));
+        p.workspace_root = proj.to_string_lossy().into_owned();
+
+        let out = router.dispatch(&p, &NoopSink).await;
+
+        assert_eq!(out.status, STATUS_SUCCESS, "{}", out.error);
+        let r = out.result.expect("success 必须带 result");
+        assert_eq!(r["matches"], json!(["deep/target.rs"]), "{r}");
+        assert!(
+            r["root"].as_str().expect("root").ends_with("proj"),
+            "默认基准必须变成下发的 workspace_root：{r}"
+        );
+        // 落到 Policy 上的也是同一个值（canonical 形态），且**没有**混进 roots 白名单。
+        assert_eq!(router.policy().roots().len(), 2, "base 绝不能被 push 进 roots");
+        assert!(router.policy().workspace_base().is_some());
+    }
+
+    /// 不可解析的 `workspace_root`：不 panic、不崩、行为回落到旧口径（roots 首根）。
+    ///
+    /// 这是 fail-closed 的端侧证据：服务端发一个端侧机器上不存在的目录（例如把 A 机器的
+    /// 会话根派给了 B 机器），端侧不能崩，也不能拿它当扫描起点去猜。
+    #[tokio::test]
+    async fn unparseable_workspace_root_falls_back_without_panic() {
+        let (tmp, proj, other) = two_root_tree();
+        let ghost = tmp.path().join("no-such-dir").join("deeper");
+        assert!(!ghost.exists(), "前提：该路径必须不存在");
+
+        let mut router = Router::new(
+            Arc::new(Policy::new(vec![other.clone(), proj.clone()], Vec::new())),
+            Arc::new(RecordingAudit::default()),
+            Arc::new(IdempotStore::with_defaults()),
+        );
+        router.register(hd_core::GlobExecutor::new(
+            Arc::clone(router.policy()),
+            hd_core::DEFAULT_GLOB_LIMIT,
+        ));
+
+        let mut p = dispatch_payload("evt-base-2", "glob", now_ms() + 10_000);
+        p.args = Some(json!({ "pattern": "**/*.rs" }));
+        p.workspace_root = ghost.to_string_lossy().into_owned();
+
+        let out = router.dispatch(&p, &NoopSink).await;
+
+        assert_eq!(out.status, STATUS_SUCCESS, "不得 panic/崩溃：{}", out.error);
+        assert!(
+            router.policy().workspace_base().is_none(),
+            "不可解析的 base 必须被丢弃（fail-closed）"
+        );
+        let r = out.result.expect("success 必须带 result");
+        assert_eq!(
+            r["matches"],
+            json!(["other.rs"]),
+            "必须回落到 roots 首根 {r}"
+        );
+        assert!(
+            r["root"].as_str().expect("root").ends_with("other"),
+            "回落证据：{r}"
+        );
+    }
+
+    /// 空 `workspace_root`（旧服务端）必须**不动**已有 base —— 否则宿主经
+    /// `reload_policy` 配好的初始起点会被每一次旧服务端派发悄悄清掉。
+    #[tokio::test]
+    async fn empty_workspace_root_does_not_clear_existing_base() {
+        let (_tmp, proj, other) = two_root_tree();
+        let policy = Arc::new(
+            Policy::new(vec![other.clone(), proj.clone()], Vec::new())
+                .with_workspace_base(Some(proj.clone())),
+        );
+        let router = Router::new(
+            Arc::clone(&policy),
+            Arc::new(RecordingAudit::default()),
+            Arc::new(IdempotStore::with_defaults()),
+        );
+
+        let p = dispatch_payload("evt-base-3", "fs.list", now_ms() + 5_000);
+        assert!(p.workspace_root.is_empty());
+        router.dispatch(&p, &NoopSink).await;
+
+        assert!(
+            policy.workspace_base().is_some(),
+            "空 workspace_root 不得清掉已有 base（旧服务端兼容）"
+        );
     }
 }

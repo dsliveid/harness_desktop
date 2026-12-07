@@ -880,6 +880,79 @@ fn handle_frame(
             });
             FrameAction::Continue
         }
+        // ============ 工作区能力原语（能力代理，2026-12）============
+        //
+        // 与 `fs.list` 同构的三条约束（独立信号量 / 经 tasks 派发 / 失败也回帧），
+        // 但**独立信号量**：写文件可能几十毫秒到几秒，绝不能让目录浏览跟着排队。
+        //
+        // 🔴 与服务端的契约：失败的**也必须回帧**。静默会让服务端干等 10 秒超时，
+        //    那正是 `fs.list` 历史上踩过的坑（见下方 Unknown 分支的注释）。
+        MessageType::WorkspaceInvoke => {
+            let req_id = env.id.clone();
+            let payload = match env.decode::<hd_protocol::payload::WorkspaceInvokePayload>() {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    warn!(req_id = %req_id, "workspace.invoke 无负载，回 bad_frame");
+                    spawn_reply(
+                        tasks,
+                        out_tx.clone(),
+                        crate::frames::error_envelope(
+                            &req_id,
+                            error_code::FRAME_BAD_FRAME,
+                            "workspace.invoke 缺少负载",
+                        ),
+                    );
+                    return FrameAction::Continue;
+                }
+                Err(e) => {
+                    warn!(error = %e, req_id = %req_id, "workspace.invoke 负载解码失败，回 bad_frame");
+                    spawn_reply(
+                        tasks,
+                        out_tx.clone(),
+                        crate::frames::error_envelope(
+                            &req_id,
+                            error_code::FRAME_BAD_FRAME,
+                            "workspace.invoke 负载解码失败",
+                        ),
+                    );
+                    return FrameAction::Continue;
+                }
+            };
+
+            let router_owned = router.map(Arc::clone);
+            let tx = out_tx.clone();
+            tasks.spawn(async move {
+                // 能力原语涉及同步磁盘 IO：放进阻塞池，绝不占用 async 执行器线程。
+                // `spawn_blocking` 的返回值经 await 拿回，失败也回帧（绝不静默）。
+                let op = payload.op.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    crate::workspace_invoke::handle_workspace_invoke(
+                        router_owned.as_ref(),
+                        &payload,
+                    )
+                })
+                .await;
+                let res = match joined {
+                    Ok(r) => r,
+                    Err(e) => hd_protocol::payload::WorkspaceInvokeResultPayload {
+                        ok: false,
+                        code: "io".to_string(),
+                        error: format!("能力原语执行任务异常：{e}"),
+                        ..Default::default()
+                    },
+                };
+                crate::workspace_invoke::log_outcome(&env.id, &op, &res);
+                let reply = Envelope::new(
+                    crate::workspace_invoke::reply_type(),
+                    env.id.clone(),
+                    serde_json::to_value(&res).ok(),
+                );
+                if tx.send(reply).await.is_err() {
+                    debug!(req_id = %env.id, "能力原语应答未发出（出站队列已关闭）");
+                }
+            });
+            FrameAction::Continue
+        }
         // 其余帧（pong / welcome / 租约 / fs.list.result 等）当前不参与判定
         MessageType::Pong
         | MessageType::Welcome
@@ -887,6 +960,7 @@ fn handle_frame(
         | MessageType::Ping
         | MessageType::LeaseRevoked
         | MessageType::FsListResult
+        | MessageType::WorkspaceInvokeResult
         | MessageType::TaskProgress
         | MessageType::TaskResult => FrameAction::Continue,
         // ============ 未知帧：快速失败优于 3 秒长等待 ============

@@ -16,15 +16,20 @@
 
 pub mod executor;
 pub mod security;
+pub mod snapshot;
 
 pub use executor::fs::{list_dirs, DirEntry, DirListing, ListDirsExecutor, FS_MAX_DIRS};
+pub use executor::fs_edit::{EditFileExecutor, EditFileResult, EDIT_FILE_ARG_KEYS};
 pub use executor::fs_glob::{GlobExecutor, GlobResult, DEFAULT_GLOB_LIMIT, MAX_GLOB_DEPTH};
 pub use executor::fs_grep::{GrepExecutor, GrepResult, DEFAULT_GREP_HITS, MAX_CONTEXT_LINES};
 pub use executor::fs_outline::{FileOutlineExecutor, OutlineItem, OutlineResult};
 pub use executor::fs_read::{ReadFileExecutor, ReadFileResult, DEFAULT_READ_LIMIT, MAX_READ_LIMIT};
-pub use executor::fs_util::{READ_MAX_BYTES, SEARCH_MAX_FILE_BYTES};
+pub use executor::fs_util::{READ_MAX_BYTES, SEARCH_MAX_FILE_BYTES, WRITE_MAX_BYTES};
+pub use executor::fs_write::{WriteFileExecutor, WriteFileResult};
 pub use executor::{
-    ExecCtx, ExecError, ExecOutput, Executor, Limits, NoopSink, ProgressSink, SourceTrust,
+    DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, NoopSink, ProgressSink,
+    SourceTrust,
 };
 pub use security::guard::{AuditEvent, AuditOutcome, AuditSink, Guarded, NullAuditSink, Policy};
 pub use security::roots::default_roots;
+pub use snapshot::{SnapshotMeta, SnapshotStore, SNAPSHOT_KEEP, SNAPSHOT_MAX_BYTES};
