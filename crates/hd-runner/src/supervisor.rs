@@ -504,8 +504,28 @@ impl<C: Connector, S: Sleeper> Supervisor<C, S> {
                         heartbeat: link.heartbeat(),
                     });
 
+                    let connected_at = Instant::now();
                     let err =
                         session_loop(&mut link, self.router.as_ref(), self.max_concurrency).await;
+                    // 🚨 断开原因必须落日志（2026-12 补强，勿删）：
+                    //
+                    // 原先只发 `SupervisorEvent::Disconnected` 事件，而事件仅进宿主的
+                    // **内存 ring**（UI 日志面板），**不落 host.log**。于是排查
+                    // 「服务端每 60 秒看到一次 EOF」时，端侧日志一片空白，只能反推。
+                    //
+                    // 这条 warn 是端侧唯一的持久化锚点，字段刻意选成可定案的形态：
+                    //   - reason：silence_timeout / read_error / peer_closed / send_failed
+                    //   - alive：本次连接存活时长（与服务端 connected_for 对账）
+                    //   - interval_s / read_timeout_s：实际生效的心跳参数（来自 welcome）
+                    let hb = link.heartbeat();
+                    tracing::warn!(
+                        reason = %classify_disconnect(&err),
+                        alive = %format!("{:.3}s", connected_at.elapsed().as_secs_f64()),
+                        interval_s = hb.interval.as_secs(),
+                        read_timeout_s = hb.read_timeout().as_secs(),
+                        error = %err,
+                        "设备连接断开"
+                    );
                     observer.on_event(SupervisorEvent::Disconnected {
                         reason: err.to_string(),
                     });
@@ -565,6 +585,37 @@ fn silence_error(hb: HeartbeatPolicy) -> TransportError {
     TransportError::Server {
         code: error_code::FRAME_OFFLINE_TIMEOUT.to_string(),
         message: format!("{}s 内未收到任何帧", hb.read_timeout().as_secs()),
+    }
+}
+
+/// 把连接层错误归一成**可定案的稳定标识**（写进断开日志的 `reason` 字段）。
+///
+/// 为什么需要它：排查「服务端每 60 秒看到一次 EOF」时，光看 `error` 文案无法
+/// 区分「端侧主动超时」与「对端关闭」——而这两者的修法完全相反。下面四个取值
+/// 直接对应该定案表：
+///
+/// | reason          | 含义                                    | 下一步查什么 |
+/// |-----------------|-----------------------------------------|--------------|
+/// | `silence_timeout` | 端侧在 `read_timeout` 内一帧都没收到   | 服务端 pong 是否发出 / 传输层丢帧 |
+/// | `peer_closed`     | 对端正常关闭（服务端主动关连接）        | 服务端为何关（Sweep / 顶替 / 停机）|
+/// | `send_failed`     | 端侧写帧失败                            | 底层网络 |
+/// | `server_error`    | 服务端下发 error 帧拒绝                 | 看 error 帧的 code |
+/// | `other`           | 其余（协议/负载/未分类）                | 看 error 原文 |
+fn classify_disconnect(err: &TransportError) -> &'static str {
+    match err {
+        // silence_error 的唯一特征：code 等于 FRAME_OFFLINE_TIMEOUT。
+        TransportError::Server { code, .. } if code == error_code::FRAME_OFFLINE_TIMEOUT => {
+            "silence_timeout"
+        }
+        // 读帧返回 None 时借用 FRAME_SERVER_CLOSING 表示「对端正常关闭」。
+        TransportError::Server { code, .. } if code == error_code::FRAME_SERVER_CLOSING => {
+            "peer_closed"
+        }
+        TransportError::Server { .. } => "server_error",
+        TransportError::Ws(_) | TransportError::Protocol(_) | TransportError::Payload(_) => {
+            "read_error"
+        }
+        TransportError::Unauthorized(_) => "unauthorized",
     }
 }
 
@@ -1011,6 +1062,62 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    // ============ 断开原因分类（2026-12 补强）============
+    //
+    // 排查「服务端每 60s 看到一次 EOF」时，必须能区分「端侧主动超时」与
+    // 「对端关闭」—— 两者修法完全相反，而日志里只看 error 文案分辨不出来。
+
+    /// `silence_error` 必须被识别为 `silence_timeout`（端侧主动超时）。
+    #[test]
+    fn classify_disconnect_recognises_silence_timeout() {
+        let err = silence_error(HeartbeatPolicy::from_welcome(15, 45));
+        assert_eq!(
+            classify_disconnect(&err),
+            "silence_timeout",
+            "read_timeout 到期必须归为 silence_timeout（而非 read_error）"
+        );
+    }
+
+    /// 对端正常关闭（借用 FRAME_SERVER_CLOSING 表示）必须被识别为 `peer_closed`。
+    #[test]
+    fn classify_disconnect_recognises_peer_closed() {
+        let err = TransportError::Server {
+            code: error_code::FRAME_SERVER_CLOSING.to_string(),
+            message: "服务端关闭".into(),
+        };
+        assert_eq!(classify_disconnect(&err), "peer_closed");
+    }
+
+    /// 底层读错误归为 `read_error`，与服务端主动关闭区分开。
+    #[test]
+    fn classify_disconnect_recognises_read_error() {
+        let err = TransportError::Ws("connection reset by peer".into());
+        assert_eq!(classify_disconnect(&err), "read_error");
+    }
+
+    /// 分类结果必须互不相同：若两个分支返回同一字符串，定案表就失效了。
+    #[test]
+    fn classify_disconnect_variants_are_distinct() {
+        let hb = HeartbeatPolicy::from_welcome(15, 45);
+        let cases = [
+            silence_error(hb),
+            TransportError::Server {
+                code: error_code::FRAME_SERVER_CLOSING.to_string(),
+                message: String::new(),
+            },
+            TransportError::Ws("x".into()),
+            TransportError::Server {
+                code: "device.revoked".into(),
+                message: String::new(),
+            },
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for err in &cases {
+            let r = classify_disconnect(err);
+            assert!(seen.insert(r), "分类结果重复：{r}（定案表将失效）");
+        }
+    }
 
     /// 一次读帧的结果（测试脚本的最小单元）。
     type FrameResult = Result<Option<Envelope>, TransportError>;

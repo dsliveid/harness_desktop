@@ -14,7 +14,7 @@ use crate::executor::{
     DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink, SourceTrust,
 };
 use crate::security::paths::{
-    canonical, display_path, has_dotdot_segment, is_fs_root_level, is_within,
+    canonical, display_path, has_dotdot_segment, is_within,
 };
 use crate::security::redact::scrub;
 
@@ -316,19 +316,15 @@ impl Policy {
             return Ok(p.to_path_buf());
         }
 
-        // 基准链（与 `fs_util::resolve_base:185-198` 逐字同源，改动必须两处同步）：
+        // 基准链（与 `fs_util::resolve_base` 同源，改动必须两处同步）：
         // `workspace_base` 优先 —— 服务端派发任务时带来的「会话工作区根」最能表达
         // 「用户此刻在哪个项目里工作」；未设时回落白名单首根（旧行为兜底）。
         // 注意两者形态不同：`workspace_base()` 返回所有权 `Option<PathBuf>`
         // （内部是 RwLock，不能把读锁 guard 泄漏出去），`roots().first()` 是
         // `&PathBuf`，故需 `.cloned()` 才能与之对齐。
-        //
-        // base 只读一次并记住来源：RwLock 允许并发热更，若上面取基准、下面再读一次
-        // 判断「有没有设过」，两次之间被 `set_workspace_base` 插入就会得出自相矛盾的
-        // 结论（拿 A 却按 B 判）—— 这里用同一个快照，语义封闭。
-        let from_workspace = self.workspace_base();
-        let using_workspace_base = from_workspace.is_some();
-        let base = from_workspace.or_else(|| self.roots.first().cloned());
+        let base = self
+            .workspace_base()
+            .or_else(|| self.roots.first().cloned());
 
         let base = match base {
             Some(b) => b,
@@ -342,16 +338,21 @@ impl Policy {
             }
         };
 
-        // 兜底（fail-closed）：只有在「base 没设过、退化成 roots 首根」且该首根本身
-        // 就是文件系统根层级时才拒绝。显式设了 workspace_base 的场景不在此列 ——
-        // 那说明宿主/服务端确实指明了项目目录，即便它恰好是盘符根也是配置者的意图。
-        if !using_workspace_base && is_fs_root_level(&base) {
-            return Err(ExecError::PathDenied {
-                path: p.to_string_lossy().into_owned(),
-                reason: DenyReason::RecursiveTooBroad,
-            });
-        }
-
+        // 🚨 这里**绝不能**加「递归扫描护栏」（2026-12 回归事故，勿重犯）：
+        //
+        // 上一轮曾在此处加过：
+        //     if !using_workspace_base && is_fs_root_level(&base) { 拒绝 }
+        // 结果把「glob/grep 无 path 时的全盘递归护栏」错放到了**所有文件工具的
+        // 公共路径归一入口** —— 于是 list_dir{"."} / list_dir{"web"} /
+        // read_file{"go.mod"} 等**一切相对路径**在 base 为 None（回落到盘符根）
+        // 时被无条件拒绝，报「未指定起始目录且默认基准为文件系统根」。
+        // 实测：hd-cli --once 下相对路径全挂、绝对路径全通。
+        //
+        // 正确的边界：
+        //   - `absolutize` 只负责「把相对路径拼到基准上」，不做任何范围判断；
+        //   - 递归护栏属于 glob/grep 的**语义**（「没有起点就全盘递归」），
+        //     必须留在 fs_glob.rs / fs_grep.rs 内部，由它们自己判 `raw_path.is_none()`；
+        //   - 拼接结果的范围与越界由 `check_path` 三闸负责（本函数之后立即调用）。
         Ok(base.join(p))
     }
 
@@ -946,13 +947,19 @@ mod tests {
         );
     }
 
-    /// 🔴 fail-closed 兜底：无 `workspace_base` 且白名单首根就是**盘符根**时，
-    /// 相对路径必须被拒（`RecursiveTooBroad`），**绝不**返回 `C:\xxx`。
+    /// 🔴 回归防线：`absolutize` **绝不可**应用「递归扫描护栏」。
     ///
-    /// 静默返回 `C:\go.mod` 的后果比报错更坏：读它是假的 404，`"."` 直接列出整盘，
-    /// 写文件则把内容丢到 C 盘根下而用户毫无察觉。
+    /// 历史事故（2026-12）：曾在此处加过
+    /// `if !using_workspace_base && is_fs_root_level(&base) { 拒绝 }`，
+    /// 结果 list_dir{"."} / read_file{"go.mod"} 等**一切相对路径**在无
+    /// workspace_base 时被无条件拒绝（实测 hd-cli --once：相对路径全挂、
+    /// 绝对路径全通），产品侧表现为「所有工具调用都失败」。
+    ///
+    /// 正确的边界：`absolutize` 只把相对路径拼到基准上；范围与越界由随后的
+    /// `check_path` 三闸判定；「没有起点就全盘递归」这个语义护栏只属于
+    /// glob/grep（在它们各自的 executor 内按 `raw_path.is_none()` 判定）。
     #[test]
-    fn absolutize_rejects_relative_when_base_is_fs_root() {
+    fn absolutize_never_applies_recursion_guard() {
         // 取当前盘符的根层级（Windows 上是 `C:\` 之类，Unix 上是 `/`），
         // 避免硬编码盘符在不同机器上失效。
         let fs_root = std::env::current_dir()
@@ -967,37 +974,59 @@ mod tests {
         );
 
         let policy = Arc::new(Policy::new(vec![fs_root.clone()], vec![]));
-        // 前置校验：Policy::new 的 canonicalize 没有把根丢掉（否则测不出兜底）
         assert_eq!(
             policy.roots().first().map(|p| p.as_path()),
             Some(fs_root.as_path()),
             "根必须被保留，否则本用例退化为 EmptyRoots"
         );
 
+        // 无 workspace_base、首根是盘符根：相对路径**必须照常归一**，
+        // 结果就是 root.join(rel)。这正是 list_dir{"."} 能工作的前提。
         for rel in [".", "go.mod", "web/package.json"] {
-            let err = policy
+            let got = policy
                 .absolutize(Path::new(rel))
-                .expect_err("基准是盘符根时必须 fail-closed");
-            match err {
-                ExecError::PathDenied { reason, .. } => {
-                    assert_eq!(
-                        reason,
-                        DenyReason::RecursiveTooBroad,
-                        "{rel} 应报 RecursiveTooBroad"
-                    )
-                }
-                other => panic!("{rel} 期望 PathDenied，得到 {other:?}"),
-            }
+                .unwrap_or_else(|e| panic!("{rel} 必须能归一（不得应用递归护栏），实际失败: {e:?}"));
+            assert_eq!(
+                got,
+                fs_root.join(rel),
+                "{rel} 应拼到基准（盘符根）上，而不是被拒绝"
+            );
         }
 
-        // 显式设了 base 时不受该兜底影响：配置者确实指明了起点。
+        // 设了 workspace_base 时仍以 base 优先（基准链语义不变）。
         let tmp = tempfile::tempdir().expect("tmpdir");
         let spelled = Arc::new(
             Policy::new(vec![fs_root], vec![]).with_workspace_base(Some(tmp.path().to_path_buf())),
         );
+        let got = spelled
+            .absolutize(Path::new("go.mod"))
+            .expect("设了 workspace_base 时相对路径必须照旧归一");
         assert!(
-            spelled.absolutize(Path::new("go.mod")).is_ok(),
-            "设了 workspace_base 时相对路径必须照旧归一"
+            got.starts_with(tmp.path()),
+            "应拼到 workspace_base 下，得到 {got:?}"
+        );
+    }
+
+    /// 递归护栏的**正确位置**验证：glob/grep 在「无显式 path 且基准是盘符根」
+    /// 时仍必须拒绝（该逻辑在 fs_glob/fs_grep 内部，不在 absolutize）。
+    ///
+    /// 本用例只断言 `absolutize` 与护栏是**解耦**的：absolutize 放行 ≠ 允许全盘递归。
+    /// glob/grep 侧的护栏由它们自己的单测
+    /// （`glob_without_path_at_fs_root_is_rejected_immediately` 等）锁定。
+    #[test]
+    fn recursion_guard_belongs_to_glob_grep_not_absolutize() {
+        let fs_root = std::env::current_dir()
+            .expect("cwd")
+            .ancestors()
+            .last()
+            .expect("root ancestor")
+            .to_path_buf();
+        let policy = Arc::new(Policy::new(vec![fs_root], vec![]));
+
+        // absolutize 放行相对路径 —— 这是「路径归一」的职责边界。
+        assert!(
+            policy.absolutize(Path::new(".")).is_ok(),
+            "absolutize 不得拒绝相对路径（护栏属于 glob/grep）"
         );
     }
 

@@ -522,6 +522,15 @@ pub enum ReinjectOutcome {
     Renewed,
     /// 会话失效且续期失败：本地会话已清空、Cookie 已清，设备绑定保留。
     Cleared(SessionFault),
+    /// 服务端不可达，无法判断凭据是否有效：**保留**本地凭据，等恢复后重试。
+    ///
+    /// 与 [`Self::Cleared`] 的关键区别：后者是服务端**明确否认**（必须重新配对），
+    /// 前者是**没有应答**（服务端可能只是没起来）。把后者误判成前者会让用户
+    /// 白白重配一次设备（2026-12 实测：桌面端先于服务端启动即触发）。
+    WaitingForServer {
+        /// 具体传输层故障（当前恒为 `Network`，保留字段便于将来细分）。
+        fault: SessionFault,
+    },
 }
 
 impl ReinjectOutcome {
@@ -529,8 +538,15 @@ impl ReinjectOutcome {
     /// GUI 层据此决定要不要刷新页面（把新会话应用到已发出的请求上）。
     ///
     /// `Replayed` 不算改变：它写回的是同一份 Cookie，刷新只会白白多一次加载。
+    /// `WaitingForServer` 也不算：凭据被保留，Cookie 未被改动 —— 此时刷新
+    /// 只会把一个「等待中」的界面重载成另一个「等待中」的界面，纯属抖动。
     pub fn page_should_reload(self) -> bool {
         matches!(self, ReinjectOutcome::Renewed | ReinjectOutcome::Cleared(_))
+    }
+
+    /// 是否处于「等服务端恢复」状态（GUI 据此展示等待提示而非错误）。
+    pub fn is_waiting_for_server(self) -> bool {
+        matches!(self, ReinjectOutcome::WaitingForServer { .. })
     }
 }
 
@@ -1006,6 +1022,28 @@ async fn renew_or_clear(
         }
         Err(e) => {
             let fault = renew_failure_fault(&e);
+            // 🚨 网络类故障**绝不清凭据**（2026-12 修复，勿回退）：
+            //
+            // 实测事故：桌面端先于服务端启动 → 校验会话连接失败 → 续期也失败
+            // （fault="network"）→ 旧实现照样 `clear_local_session` 把 user_token
+            // 与 Cookie 一起清掉。结果是 UI 卡在「既没登录、又不会自动恢复」，
+            // 用户只能手动重启桌面端才恢复。
+            //
+            // 语义上二者截然不同：
+            //   - Network：**无法判断**凭据是否有效（服务端没应答）。此时清凭据
+            //     等于把「服务端暂时没起来」误判成「你被登出了」。
+            //   - Expired / Revoked / OwnerUnknown：服务端明确否认，必须清。
+            //
+            // 保留凭据后，USER 手动刷新或桌面端重试一次即可自愈 —— 前提是
+            // 调用方（bootstrap）会重试，见 WaitingForServer 的引入。
+            if fault == SessionFault::Network {
+                tracing::warn!(
+                    fault = fault.as_str(),
+                    error = %e,
+                    "设备令牌续期失败（服务端不可达）：保留本地凭据，等待服务端恢复后重试"
+                );
+                return ReinjectOutcome::WaitingForServer { fault };
+            }
             tracing::warn!(
                 fault = fault.as_str(),
                 error = %e,
@@ -3668,5 +3706,90 @@ mod tests {
         unpair_device_with(&st2, &gw).await.expect("解绑应成功");
         assert!(!st2.signed_in(), "解绑必须清会话");
         assert!(!device_status(&st2).paired, "解绑必须清设备绑定");
+    }
+
+    // ============ 服务端不可达 ≠ 凭据失效（2026-12 实测缺陷回归）============
+    //
+    // 实测事故：桌面端先于服务端启动 →
+    //   校验会话失败（连接失败）→ 续期也失败（fault="network"）→
+    //   旧实现照样 clear_local_session，把 user_token 与 Cookie 一起清掉 →
+    //   界面卡在「既没登录、又不会自动恢复」，用户只能手动重启桌面端。
+    //
+    // 语义铁律：服务端**没应答**时无法判断凭据是否有效，必须保留；
+    //   只有服务端**明确否认**（401/403/revoked）才清。
+
+    /// 网络故障：续期失败必须**保留**用户会话，且不改动 Cookie。
+    #[tokio::test]
+    async fn reinject_renew_network_failure_keeps_credentials() {
+        let (st, sink) = signed_in_state("hgt_expired");
+        let gw = StubGateway::new(
+            SessionVerify::Invalid,
+            // 连接失败 → renew_failure_fault 归一为 Network。
+            Some(Err(crate::pairing::PairingError::Http(
+                "connect to 127.0.0.1:5611 failed".into(),
+            ))),
+        );
+
+        let out = reinject_session_cookie_with(&st, "http://x", &gw).await;
+
+        assert_eq!(
+            out,
+            ReinjectOutcome::WaitingForServer {
+                fault: SessionFault::Network
+            },
+            "网络故障必须是「等待服务端」而非「已清除」"
+        );
+        assert!(
+            out.is_waiting_for_server(),
+            "GUI 据此展示等待提示而非错误页"
+        );
+        assert!(
+            !out.page_should_reload(),
+            "凭据未变、Cookie 未动，刷新页面纯属抖动"
+        );
+        assert_eq!(sink.set_count(), 0, "不得写入任何新 Cookie");
+        assert_eq!(
+            sink.clear_count(),
+            0,
+            "🔴 网络故障绝不能清 Cookie：那会让用户以为被登出"
+        );
+        assert!(
+            st.user_token()
+                .expect("读会话")
+                .map(|t| t.expose().to_string())
+                .is_some(),
+            "🔴 网络故障必须保留本地会话凭据，否则服务端起来后无从自愈"
+        );
+        assert!(
+            st.device_token().expect("读设备令牌").is_some(),
+            "设备绑定当然也要保留"
+        );
+    }
+
+    /// 对照组：服务端**明确否认**（revoked）仍必须清凭据 —— 这条不能被上一条放宽。
+    #[tokio::test]
+    async fn reinject_renew_revoked_still_clears_credentials() {
+        let (st, sink) = signed_in_state("hgt_expired");
+        let gw = StubGateway::new(
+            SessionVerify::Invalid,
+            Some(Err(crate::pairing::PairingError::Rejected {
+                code: "device.revoked".into(),
+                message: "设备已吊销".into(),
+            })),
+        );
+
+        let out = reinject_session_cookie_with(&st, "http://x", &gw).await;
+
+        assert_eq!(out, ReinjectOutcome::Cleared(SessionFault::Revoked));
+        assert!(!out.is_waiting_for_server(), "明确否认不是「等待」");
+        assert_eq!(sink.clear_count(), 1, "必须清掉 hg_sess");
+        assert!(
+            st.user_token().expect("读会话").is_none(),
+            "服务端明确否认时必须清空会话"
+        );
+        assert!(
+            st.device_token().expect("读设备令牌").is_some(),
+            "保留设备绑定，用户只需重新登录而非重新配对设备"
+        );
     }
 }

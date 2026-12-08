@@ -80,6 +80,20 @@ pub fn handle_workspace_invoke(
     };
     let policy = router.policy();
 
+    // 🚨 服务端下发的会话工作区根 → 热更为 Policy 的缺省基准（2026-12 修复）。
+    //
+    // 缺陷形态：能力代理只传相对路径（`.harness/todo.json`）。若本机此刻还没有
+    // `workspace_base`（首次调用，或 `task.dispatch` 尚未跑过），`absolutize`
+    // 会回落到白名单首根 `C:\`，拼成 `C:\.harness\todo.json` → `path_not_found`。
+    // 由每次原语自带基准，时序就不再依赖「之前是否跑过 task.dispatch」。
+    //
+    // 🔴 复用既有 `set_workspace_base`（内部 canonicalize + fail-closed），
+    //    绝不并入 `roots` 白名单 —— 归属判定仍由三闸负责。
+    //    解析失败时该函数自己会丢弃并 warn，本处无需额外处理。
+    if !req.workspace_root.trim().is_empty() {
+        policy.set_workspace_base(Some(std::path::PathBuf::from(&req.workspace_root)));
+    }
+
     match req.op.as_str() {
         workspace_op::READ_FILE => handle_read(policy.as_ref(), req),
         workspace_op::WRITE_FILE => handle_write(policy.as_ref(), req),
@@ -447,6 +461,7 @@ mod tests {
             op: workspace_op::WRITE_FILE.into(),
             path: format!("{rel_dir}/new.txt"),
             data: base64_encode(b"written\n"),
+            ..Default::default()
         };
         let res = handle_write(&policy, &req);
         assert!(res.ok, "相对路径必须能写，实际 code={} err={}", res.code, res.error);
@@ -503,5 +518,100 @@ mod tests {
             "文案应指明 DotDot 原因，实际：{}",
             res.error
         );
+    }
+
+    // ============ 载荷下发的 workspace_root（2026-12 修复）============
+    //
+    // 缺陷：能力代理只传相对路径，端侧若无 workspace_base 会回落到盘符根，
+    // 把 `.harness/todo.json` 拼成 `C:\.harness\todo.json` → path_not_found。
+    // 修法：每次原语自带 workspace_root，热更为 Policy 的 base。
+
+    /// 🔴 安全底线：`workspace_root` 只作缺省基准，**绝不并入 roots 白名单**。
+    ///
+    /// 若被塞进 roots，等于「服务端下发一个路径就扩大了端侧可访问范围」——
+    /// 那是严重越权。归属判定必须始终只由 roots 决定。
+    #[test]
+    fn workspace_root_never_enters_roots_allowlist() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = std::sync::Arc::new(hd_core::Policy::new(
+            vec![tmp.path().to_path_buf()],
+            Vec::new(),
+        ));
+        let before = policy.roots().len();
+
+        let other = tempfile::tempdir().expect("another dir");
+        let router = crate::router::Router::new(
+            std::sync::Arc::clone(&policy),
+            std::sync::Arc::new(hd_core::NullAuditSink),
+            std::sync::Arc::new(crate::idempot::IdempotStore::with_defaults()),
+        );
+        // 走真实入口：载荷带 workspace_root → 应只热更 base。
+        let _ = handle_workspace_invoke(
+            Some(&std::sync::Arc::new(router)),
+            &WorkspaceInvokePayload {
+                op: workspace_op::LIST.into(),
+                path: String::new(),
+                workspace_root: other.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            policy.roots().len(),
+            before,
+            "🔴 workspace_root 绝不能并入 roots 白名单（那等于扩大可访问范围）"
+        );
+    }
+
+    /// 下发的 workspace_root 必须被采纳为 base：相对路径拼到它下面。
+    #[test]
+    fn payload_workspace_root_becomes_default_base() {
+        let (tmp, policy, _rel) = policy_with_project();
+        // 在同一个白名单根下再建一个子目录当「会话工作区根」
+        let sub = tmp.path().join("proj");
+        std::fs::create_dir_all(sub.join(".harness")).expect("mkdir");
+        std::fs::write(sub.join(".harness").join("todo.json"), b"[]").expect("seed");
+
+        let router = crate::router::Router::new(
+            std::sync::Arc::clone(&policy),
+            std::sync::Arc::new(hd_core::NullAuditSink),
+            std::sync::Arc::new(crate::idempot::IdempotStore::with_defaults()),
+        );
+        let router = std::sync::Arc::new(router);
+
+        // 相对路径 `.harness/todo.json` 应解析到 workspace_root/proj 下，
+        // 而不是白名单首根下（否则会报 path_not_found）。
+        let res = handle_workspace_invoke(
+            Some(&router),
+            &WorkspaceInvokePayload {
+                op: workspace_op::READ_FILE.into(),
+                path: ".harness/todo.json".into(),
+                workspace_root: sub.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            res.ok,
+            "带 workspace_root 时相对路径应命中 {}，实际 code={} err={}",
+            sub.display(),
+            res.code,
+            res.error
+        );
+    }
+
+    /// workspace_root 为空（旧服务端）时不得改变既有行为。
+    #[test]
+    fn empty_workspace_root_keeps_legacy_behaviour() {
+        let (_tmp, policy, rel_dir) = policy_with_project();
+        let res = handle_list(
+            &policy,
+            &WorkspaceInvokePayload {
+                op: workspace_op::LIST.into(),
+                path: rel_dir.clone(),
+                workspace_root: String::new(),
+                ..Default::default()
+            },
+        );
+        assert!(res.ok, "空 workspace_root 应回落到既有基准：{}", res.error);
     }
 }

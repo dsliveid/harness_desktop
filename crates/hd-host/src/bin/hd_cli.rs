@@ -281,15 +281,19 @@ fn read_token_file(path: &Path) -> Result<String, String> {
     Ok(token)
 }
 
-/// tracing 一律指向 stderr。
+/// tracing：统一委托给 `hd_runner` 的同一实现（2026-12 修正）。
+///
+/// ## 为什么要删掉本文件原先的那份
+///
+/// 原先这里有一份**独立实现**（只写 stderr），而 `hd_runner::run_cli` 里另有一份
+/// （写 stderr + 文件）。两份实现必然漂移 —— 实际就发生了：把文件日志加到库里那份后，
+/// 本 CLI 走的仍是自己这份，于是「改了代码、编译通过、就是没有 runner.log」，
+/// 排查陷入停滞。
+///
+/// 现在全项目**只有一份**日志初始化：`hd_runner::init_stderr_tracing`。
+/// 注意 stdout 仍被 JSONL 独占 —— 日志只走 stderr（+ 文件），不碰 stdout。
 fn init_stderr_tracing() {
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+    hd_runner::init_stderr_tracing();
 }
 
 /// 把 `SupervisorEvent` 逐条打成 stdout 的 JSONL。

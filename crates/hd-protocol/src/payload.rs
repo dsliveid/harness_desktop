@@ -340,6 +340,18 @@ pub struct WorkspaceInvokePayload {
     /// base64 编码的写入内容（仅 write_file）。
     #[serde(default)]
     pub data: String,
+    /// 会话工作区根：**本机上的**绝对路径（服务端 2026-12 起下发）。
+    ///
+    /// 为什么需要它：能力代理只传相对路径（如 `.harness/todo.json`），归一靠
+    /// `Policy::absolutize` 拼到基准上。若本机此刻还没有 `workspace_base`
+    /// （首次调用、或 `task.dispatch` 尚未热更），就会回落到白名单首根 `C:\`，
+    /// 拼成 `C:\.harness\todo.json` → 必然 `path_not_found`（实测缺陷）。
+    ///
+    /// 🚨 这**不是**白名单授权：仍由 `Policy` 三闸判归属；
+    /// 它只决定「相对路径拼到哪儿」。为空串 = 服务端未下发（旧版本），
+    /// 本端回落到既有行为，不做任何额外动作。
+    #[serde(default)]
+    pub workspace_root: String,
 }
 
 /// 能力原语调用结果（端→服）。

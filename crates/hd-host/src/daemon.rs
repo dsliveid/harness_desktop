@@ -636,10 +636,28 @@ impl Daemon {
             .env(
                 "SYSTEMROOT",
                 std::env::var("SYSTEMROOT").unwrap_or_default(),
-            )
-            // `kill_on_drop(true)` 是**第二道**保险：即使有人误把 Child 提前 drop，
-            // 也不会留下孤儿进程。第一道保险是 stdin EOF 语义（见模块文档第 2 条）。
-            .kill_on_drop(true);
+            );
+
+        // 🚨 显式传递日志目录（2026-12 修复，勿删）：
+        //
+        // `env_clear()` 的本意是「防上游环境变量混入旧令牌」，这一点必须保留。
+        // 但它连 `APPDATA` 也一起清掉了 —— 而 Runner 的 `runner_log_path()`
+        // 正是靠 `APPDATA` 定位日志目录的。结果：`runner.log` 永远不生成，
+        // Runner 的一切日志只进 stderr → 宿主 `pump_lines` 只送内存 ring →
+        // **磁盘上完全查不到断连原因**（2026-12 实测：多轮排查卡在这里）。
+        //
+        // 对照实验可证：直接跑 `hd-cli.exe`（继承完整环境、有 APPDATA）能生成
+        // `runner.log`；而宿主派生的 Runner 从不生成 —— 差异就在这个变量。
+        //
+        // 🔴 安全边界：这里**只传目录路径**，绝不传任何凭据。
+        //    后人切勿把令牌顺手塞进环境变量里「复用」这条通道。
+        if let Some(dir) = crate::commands::log_dir() {
+            cmd.env("HARNESS_LOG_DIR", dir);
+        }
+
+        // `kill_on_drop(true)` 是**第二道**保险：即使有人误把 Child 提前 drop，
+        // 也不会留下孤儿进程。第一道保险是 stdin EOF 语义（见模块文档第 2 条）。
+        cmd.kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| DaemonError::Spawn(e.to_string()))?;
 

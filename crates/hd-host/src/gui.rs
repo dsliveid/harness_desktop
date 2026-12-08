@@ -962,11 +962,22 @@ pub fn run() -> tauri::Result<()> {
                 // WebView 在 setup 阶段已按「无 Cookie」发出了首批请求，若不刷新，
                 // 用户仍会停在登录墙上看不到刚换到的新会话。
                 // `Replayed` 不刷新 —— 写回的是同一份 Cookie，刷新纯属浪费。
-                // （导航已到新页面时 reload 无害：新页面重新加载自身。）
+                // `WaitingForServer` 也不刷新 —— 凭据被保留、Cookie 未变，
+                // 刷新只是把「等待中」重载成「等待中」（见 page_should_reload 注释）。
                 if outcome.page_should_reload() {
                     if let Some(w) = renew_app.get_webview_window("main") {
                         let _ = w.eval("window.location.reload()");
                     }
+                }
+
+                // 服务端未启动：明确告知用户在等待，而不是让界面看起来「卡死」。
+                // 用户此前的体验是「刷新后点进入主界面就卡住」——根因就是这里
+                // 既没导航（正确）、也没刷新（正确）、更没提示（缺陷）。
+                if outcome.is_waiting_for_server() {
+                    tracing::warn!(
+                        "服务端当前不可达：已保留本地凭据，等待服务端启动后重试\
+                         （界面保持设置页，无需重启桌面端）"
+                    );
                 }
             });
 
@@ -1028,7 +1039,28 @@ pub fn run() -> tauri::Result<()> {
                     },
                     "quit" => {
                         tracing::info!("托盘：用户请求退出");
-                        app.exit(0);
+                        // 🚨 必须先显式停 Runner 再退出（2026-12 修复，勿回退）：
+                        //
+                        // 原实现直接 `app.exit(0)`，完全依赖「进程退出 → OS 回收管道句柄
+                        // → Runner 读到 EOF 自杀」这条间接路径（daemon.rs 的
+                        // `StdinHandle::drop` 注释 + `kill_on_drop(true)` 是第二道保险）。
+                        // 实测该依赖会失效：Runner 若正卡在 `spawn_blocking` 的磁盘操作里，
+                        // 要等操作结束才发现 stdin 已关；`--dev` 模式的退出路径也不同。
+                        // 结果是「桌面端已停，hd-host --runner 仍残留在进程列表里」。
+                        //
+                        // 显式 shutdown() 会 stdin.close() + 标记 ShuttingDown + 交还实例锁，
+                        // 让「退出即停」不再依赖 OS 行为。
+                        //
+                        // 用 async_runtime::spawn 而非阻塞等待：shutdown 内部有 await
+                        // （等子进程退出），在托盘事件回调里阻塞会卡住 UI 线程。
+                        let app2 = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(state) = app2.try_state::<HostState>() {
+                                state.daemon().shutdown().await;
+                                tracing::info!("托盘退出：Runner 已停止，即将退出进程");
+                            }
+                            app2.exit(0);
+                        });
                     }
                     _ => {}
                 })
@@ -1170,7 +1202,31 @@ pub fn run() -> tauri::Result<()> {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
+        .expect("构建 Tauri 应用失败")
+        .run(|app, event| {
+            // 🚨 退出兜底：任何退出路径都必须先停 Runner（2026-12 补强）。
+            //
+            // 托盘「退出」已显式 shutdown（见 on_menu_event），但退出路径不止一条：
+            // 关闭最后一个窗口、任务栏/系统会话结束、`app.exit()` 被别处调用等。
+            // 这里在 ExitRequested 阶段再兜一次，保证「桌面端停 ⇒ Runner 停」
+            // 不依赖调用方记得 shutdown。
+            //
+            // 为什么用阻塞等待而非 spawn：ExitRequested 是进程退出前的最后时机，
+            // 若 spawn 到后台就返回，进程可能在 Runner 停掉之前就消失了 —— 又回到
+            // 依赖 OS 回收管道的老问题。此处阻塞几十毫秒是可接受的代价。
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                if let Some(state) = app.try_state::<HostState>() {
+                    tracing::info!("退出兜底：正在停止 Runner");
+                    tauri::async_runtime::block_on(state.daemon().shutdown());
+                    tracing::info!("退出兜底：Runner 已停止");
+                }
+            }
+        });
+
+    // `App::run` 返回 `()`，而本函数签名为 `tauri::Result<()>`：
+    // 走到这里说明事件循环已正常结束（不是构建失败），故返回 Ok。
+    Ok(())
 }
 
 #[cfg(test)]

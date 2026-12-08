@@ -217,15 +217,32 @@ impl Connection {
                     return Ok(p.pending);
                 }
                 MessageType::Error => {
-                    // 服务端主动报错（含 fatal）→ 交给上层按错误码处理
+                    // 服务端主动报错：**必须按 Fatal 区分**（2026-12 实测事故，勿回退）。
+                    //
+                    // 事故形态：服务端因白名单漏项把 `workspace.invoke.result`
+                    // 判成未知帧，回了 `error{code: device.bad_frame, fatal: false}`。
+                    // 旧实现**不区分 fatal**，一律 `return Err` → 整条连接重建 →
+                    // 服务端判离线 → **R3 取消进行中的对话** → 工具全部报
+                    // `fs.invoke_cancelled`。表象是「设备每 N 秒莫名断连」，
+                    // 实际是每个走能力代理的工具调用都触发一次断连风暴。
+                    //
+                    // 正确语义见 [`error_frame_is_fatal`]。
                     let e: hd_protocol::payload::ErrorPayload = env
                         .decode()
                         .map_err(TransportError::Protocol)?
                         .ok_or_else(|| TransportError::Payload("error 无负载".into()))?;
-                    return Err(TransportError::Ws(format!(
-                        "服务端错误: {} {}",
-                        e.code, e.message
-                    )));
+                    if error_frame_is_fatal(&e) {
+                        return Err(TransportError::Server {
+                            code: e.code,
+                            message: e.message,
+                        });
+                    }
+                    tracing::warn!(
+                        code = %e.code,
+                        message = %e.message,
+                        "收到服务端非致命错误帧，跳过并继续（不断连）"
+                    );
+                    continue;
                 }
                 _ => continue,
             }
@@ -364,4 +381,79 @@ fn new_frame_id() -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     format!("f-{ms}-{n}")
+}
+
+/// 服务端 error 帧是否**致命**（决定断连还是跳过）。
+///
+/// ## 为什么必须有这个判定（2026-12 实测事故）
+///
+/// 服务端 `MessageType.Valid()` 白名单漏了 `workspace.invoke.result`，于是端侧每次
+/// 回能力原语结果都收到 `error{code: device.bad_frame, fatal: false}`。旧实现不看
+/// `fatal` 一律 `return Err` → 整条连接重建 → 服务端判离线 → R3 取消对话 →
+/// 工具全部报 `fs.invoke_cancelled`。表象是「设备每 N 秒莫名断连」。
+///
+/// ## 判定规则
+///
+/// - `fatal == true` → 致命。`device.revoked` / `device.protocol_mismatch` 这类
+///   重连也不会好的错误，交上层按终态处理（停止重试 + 提示用户）。
+/// - `fatal == false` → **非致命**。单帧不被理解不代表链路坏了；断连的代价
+///   （重建连接 + 服务端判离线 + R3 杀对话）远大于跳过这一帧。
+///
+/// 纯函数，便于单测：不依赖真实 WS 连接即可穷举验证。
+fn error_frame_is_fatal(e: &hd_protocol::payload::ErrorPayload) -> bool {
+    e.fatal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hd_protocol::payload::ErrorPayload;
+
+    // ============ error 帧 fatal 判定（2026-12 断连风暴回归）============
+    //
+    // 事故：服务端把 `workspace.invoke.result` 判成未知帧 → 回
+    // `error{code: device.bad_frame, fatal: false}` → 端侧旧实现不看 fatal，
+    // 一律断连 → 服务端判离线 → R3 取消对话 → 工具全报 fs.invoke_cancelled。
+    //
+    // 下面两条钉死「非致命不断连、致命才断连」。
+
+    /// `fatal=false`（如 bad_frame）**不得**被当作致命——否则会触发断连风暴。
+    #[test]
+    fn non_fatal_error_does_not_tear_down_connection() {
+        let e = ErrorPayload {
+            code: "device.bad_frame".into(),
+            message: "device: 未知帧类型 \"workspace.invoke.result\"".into(),
+            fatal: false,
+        };
+        assert!(
+            !error_frame_is_fatal(&e),
+            "bad_frame 是非致命帧级错误，不得断连（断连会触发服务端判离线 + R3 杀对话）"
+        );
+    }
+
+    /// `fatal=true`（revoked / protocol_mismatch）必须断连，交上层按终态处理。
+    #[test]
+    fn fatal_error_tears_down_connection() {
+        for code in ["device.revoked", "device.protocol_mismatch"] {
+            let e = ErrorPayload {
+                code: code.into(),
+                message: "终止".into(),
+                fatal: true,
+            };
+            assert!(
+                error_frame_is_fatal(&e),
+                "{code} 是终态错误，必须断连（重连也不会好）"
+            );
+        }
+    }
+
+    /// 默认构造（fatal 缺省 false）必须按非致命处理——防止漏填字段变成断连。
+    #[test]
+    fn default_error_payload_is_non_fatal() {
+        let e = ErrorPayload::default();
+        assert!(
+            !error_frame_is_fatal(&e),
+            "fatal 缺省应为非致命：协议 field 默认值不应升级成断连"
+        );
+    }
 }

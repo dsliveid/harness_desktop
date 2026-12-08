@@ -40,8 +40,8 @@ pub use capabilities::{
     snapshot as capabilities_snapshot, PLUGIN_TOOL_PREFIX,
 };
 pub use cli::{
-    build_tool_router, dispatch_once, run_cli, run_with_auth, LocalDispatchOutcome,
-    DEFAULT_LOCAL_TIMEOUT, EXIT_NO_AUTH,
+    build_tool_router, dispatch_once, init_stderr_tracing, run_cli, run_with_auth,
+    LocalDispatchOutcome, DEFAULT_LOCAL_TIMEOUT, EXIT_NO_AUTH,
 };
 pub use frames::{error_envelope, fs_list_result_envelope, FrameOutcome};
 pub use heartbeat::HeartbeatPolicy;

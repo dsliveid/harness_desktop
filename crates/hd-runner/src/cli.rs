@@ -167,17 +167,194 @@ pub fn run_with_auth(auth: AuthConfig, dev: bool, observer: &mut impl Supervisor
     rt.block_on(run_async_body(auth, dev, ControlSource::None, observer))
 }
 
-/// 日志一律写 stderr：stdout 可能被宿主/CLI 消费方当作协议通道，绝不能混入日志。
+/// 日志写 stderr + 文件（2026-12 补强）。
 ///
-/// `try_init` 失败只意味着「已经有人初始化过」，属正常路径，静默忽略。
-fn init_stderr_tracing() {
-    let _ = tracing_subscriber::fmt()
+/// ## 为什么必须落盘
+///
+/// 原先只写 stderr。这在 **GUI 模式**下是个陷阱：宿主 `hd-host` 的
+/// `daemon.rs::pump_lines` 把 Runner 的 stderr **只送进内存 ring（UI 日志面板）**，
+/// **不写文件**。于是 Runner 的任何日志（包括断连原因）在 `host.log` 里**完全查不到**。
+///
+/// 2026-12 实测代价：服务端记录「设备每约 60 秒断连一次」，而端侧日志文件
+/// 在那段时间**零写入**，只能靠反推，多轮排查都卡在这里。
+///
+/// ## 为什么不引入 tracing-appender
+///
+/// 只有「追加到唯一文件」这一种需求，标准库 `OpenOptions` 足够；多引一个 crate
+/// 会扩大依赖面与编译时间，对单文件分发也不友好。自实现一个极简 `MakeWriter` 即可。
+///
+/// ## 公开 + 唯一入口（2026-12 修正）
+///
+/// `hd-cli` 曾有一份**独立实现**，于是「改了库里的、CLI 那份没改」造成漂移。
+/// 现在公开本函数，所有入口（`run_cli` / `hd-cli` / `run_with_auth`）都调它。
+///
+/// ## 失败**可见**（关键）
+///
+/// 原先是 `let _ = ...try_init()`，把失败完全吞掉 —— 2026-12 实测时
+/// 代码在位、编译通过、运行无报错，就是没有文件，排查陷入停滞。
+/// 现在失败必 `eprintln`（tracing 此刻不可用，只能走 stderr 原语）。
+pub fn init_stderr_tracing() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    use tracing_subscriber::Layer as _;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    // stderr 层：宿主的 UI 日志面板依赖它，**必须保留**。
+    let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .try_init();
+        .with_filter(filter.clone());
+
+    // 文件层：可选。失败就是没有，不影响启动。
+    let log_path = runner_log_path();
+    let file_layer = log_path.clone().map(|p| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(RunnerLogWriter {
+                path: std::sync::Arc::new(p),
+            })
+            .with_ansi(false) // 文件里不留颜色控制符，便于 grep
+            .with_filter(filter)
+    });
+
+    if let Err(e) = tracing_subscriber::registry()
+        .with(stderr_layer)
+        .with(file_layer)
+        .try_init()
+    {
+        // 🚨 绝不能静默：try_init 失败意味着**全局 subscriber 已被别人初始化**，
+        // 本次的日志配置（尤其文件层）整份不生效。
+        eprintln!(
+            "hd-runner: tracing 初始化失败（{e}）—— 日志将沿用既有订阅者，\
+             本次文件日志可能不生效"
+        );
+        return;
+    }
+
+    // 初始化成功后主动写一条：确保日志文件**必然被创建**，同时验证路径正确。
+    //
+    // 为什么必须打这一条：若进程此后一条日志都没有，文件就不会存在，
+    // 「文件不存在」于是有两种含义（没配好 / 没日志），排障时无法区分。
+    match &log_path {
+        Some(p) => tracing::info!(log_file = %p.display(), "hd-runner 日志已就绪（stderr + 文件）"),
+        None => tracing::info!("hd-runner 日志已就绪（仅 stderr：无法定位日志目录）"),
+    }
+}
+
+/// Runner 日志文件路径。
+///
+/// ## 优先级（多重兜底，2026-12 修正）
+///
+/// 1. **`HARNESS_LOG_DIR`** —— 宿主显式传入。**这是主路径**：宿主拉起 Runner 时
+///    用了 `env_clear()`（防旧令牌混入），连 `APPDATA` 都清掉了，子进程无法自己
+///    推导出日志目录。宿主本来就知道路径（`host.log` 就在那儿），直接传最可靠。
+/// 2. `APPDATA\harness_desktop\logs` —— 直接跑 `hd-cli` 时（继承完整环境）。
+/// 3. `LOCALAPPDATA` / `USERPROFILE` / `HOME` —— 兜底。Windows 上 `USERPROFILE`
+///    几乎总存在，即使 APPDATA 被清也能定位。
+/// 4. 全失败 → `None` + `eprintln`（降级为仅 stderr，不阻断启动）。
+///
+/// ## 为什么不能只靠 APPDATA
+///
+/// 2026-12 实测：`hd-host` 派生的 Runner 从不生成 `runner.log`，而直接跑
+/// `hd-cli.exe` 能生成 —— 差异就在 `env_clear()` 清掉了 `APPDATA`。
+fn runner_log_path() -> Option<std::path::PathBuf> {
+    // ① 宿主显式指定（主路径）。它已是完整目录，直接用它。
+    if let Some(dir) = std::env::var_os("HARNESS_LOG_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!(
+                "hd-runner: 创建日志目录失败（{}）：{e}，降级为仅 stderr",
+                dir.display()
+            );
+            return None;
+        }
+        return Some(dir.join("runner.log"));
+    }
+
+    // ②③ 自己推导：逐个候选根尝试，取第一个可用的。
+    //     顺序按「最贴合本产品约定」排：APPDATA 与宿主同根，其余为兜底。
+    let candidates: [(&str, Option<std::ffi::OsString>); 3] = [
+        ("APPDATA", std::env::var_os("APPDATA")),
+        ("LOCALAPPDATA", std::env::var_os("LOCALAPPDATA")),
+        (
+            "USERPROFILE",
+            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")),
+        ),
+    ];
+
+    for (name, value) in candidates {
+        let Some(base) = value else { continue };
+        if base.is_empty() {
+            continue;
+        }
+        let dir = std::path::PathBuf::from(base)
+            .join("harness_desktop")
+            .join("logs");
+        match std::fs::create_dir_all(&dir) {
+            Ok(()) => return Some(dir.join("runner.log")),
+            Err(e) => {
+                // 这个候选不可用就试下一个；只在最终全失败时才有噪音。
+                eprintln!(
+                    "hd-runner: 日志目录候选 {name} 不可用（{}）：{e}",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    eprintln!(
+        "hd-runner: 无法定位日志目录（HARNESS_LOG_DIR/APPDATA/LOCALAPPDATA/USERPROFILE 均不可用），降级为仅 stderr"
+    );
+    None
+}
+
+/// 极简文件 `MakeWriter`：每次写事件都以追加模式打开文件写一行。
+///
+/// 为什么每次 open 而不是长持 `File`：
+/// - 避免跨线程共享 `File` 的锁与生命周期问题；
+/// - 日志频率低（心跳成功是 debug 级、断连才 warn），open 开销可忽略；
+/// - 进程被强杀时不会丢已写入的缓冲。
+///
+/// 写失败时**静默丢弃**：日志写不进磁盘不该影响 Runner 的转发与重连逻辑。
+#[derive(Clone)]
+struct RunnerLogWriter {
+    path: std::sync::Arc<std::path::PathBuf>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RunnerLogWriter {
+    type Writer = RunnerLogFile;
+    fn make_writer(&'a self) -> Self::Writer {
+        RunnerLogFile {
+            path: std::sync::Arc::clone(&self.path),
+        }
+    }
+}
+
+/// 单次日志事件的写句柄（懒打开：真的写了才 open）。
+struct RunnerLogFile {
+    path: std::sync::Arc<std::path::PathBuf>,
+}
+
+impl std::io::Write for RunnerLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path.as_path())
+        {
+            Ok(mut f) => {
+                // 写失败也只上报「写了多少」而不报错：日志是尽力而为。
+                let _ = std::io::Write::write_all(&mut f, buf);
+                Ok(buf.len())
+            }
+            // 故意返回成功：见上，日志失败不得冒泡成业务错误。
+            Err(_) => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 建 tokio runtime；失败时**已经把错误打到 stderr**，返回应使用的退出码。
@@ -666,6 +843,47 @@ fn check_ws_url(url: &str, dev_mode: bool) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // ============ Runner 日志落盘（2026-12 补强）============
+    //
+    // 缺陷背景：Runner 日志原先只写 stderr，而 GUI 模式下宿主把 stderr
+    // **只送进内存 ring（UI 面板）、不写文件** —— 于是断连原因永远查不到。
+    // 下面两条用例钉死「文件写入器真的能落盘」与「路径不可用时不 panic」。
+
+    /// 文件写入器必须真的把内容追加到磁盘。
+    #[test]
+    fn runner_log_file_appends_to_disk() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let path = tmp.path().join("runner.log");
+
+        let mut w = RunnerLogFile {
+            path: std::sync::Arc::new(path.clone()),
+        };
+        w.write_all(b"first\n").expect("写第一行");
+        w.write_all(b"second\n").expect("写第二行");
+
+        let got = std::fs::read_to_string(&path).expect("读回日志");
+        assert_eq!(got, "first\nsecond\n", "必须是追加写，不能互相覆盖");
+    }
+
+    /// 路径不可写时必须**静默成功**（日志失败不得冒泡成业务错误）。
+    #[test]
+    fn runner_log_file_swallows_write_failure() {
+        use std::io::Write as _;
+        // 指向一个不可能创建的路径（父目录不存在且不自动建）。
+        let mut w = RunnerLogFile {
+            path: std::sync::Arc::new(std::path::PathBuf::from(
+                "Z:\\definitely\\not\\exists\\runner.log",
+            )),
+        };
+        // 不 panic、不返回 Err —— Runner 绝不能因为日志问题挂掉。
+        assert!(
+            w.write_all(b"x\n").is_ok(),
+            "日志写失败必须静默，不得影响 Runner 运行"
+        );
+    }
+
+    /// wss 永远被接受（不需要 --dev）。
     #[test]
     fn wss_is_always_accepted() {
         assert!(check_ws_url("wss://example.com/api/v1/devices/ws", false).is_ok());
