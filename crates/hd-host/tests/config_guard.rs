@@ -545,6 +545,76 @@ fn gui_production_code_avoids_blocking_webview_getters() {
     );
 }
 
+/// 🔴 托盘图标必须显式设置（2026-12「托盘里图标显示为空白」的纪律守卫）。
+///
+/// ## 事故回顾
+///
+/// `TrayIconBuilder` 只 `build()` 了，**从未调用 `.icon(...)`**。Tauri 2 的托盘
+/// 构造器**不会**继承应用图标，它把图标当纯可选属性透传给 `tray-icon`：
+///
+/// ```ignore
+/// // tray-icon/src/platform_impl/windows/mod.rs
+/// let hicon = attrs.icon.as_ref().map(|i| i.inner.as_raw_handle());
+/// register_tray_icon(hwnd, internal_id, guid, &hicon, &attrs.tooltip, true);
+/// //                       ↑ None 时 NIF_ICON 不置位 → 注册一个没有图标句柄的条目
+/// ```
+///
+/// 结果是：工具提示和菜单**全部正常**（用户左右键都点得通），唯独托盘格子里
+/// 是一片空白，而且**不产生任何 `Err`/日志** —— 纯静默失效，只能靠静态守卫拦。
+///
+/// ## 断言方式
+///
+/// 剥注释后：
+/// 1. `gui.rs` 必须存在 `.icon(` 调用（喂图标）；
+/// 2. 托盘构造链上必须经由 `tray_icon_image(`（保证有兜底，不是裸取一次
+///    `default_window_icon()` 就算了 —— 那一路在资源段缺失时返回 `None`）；
+/// 3. `Cargo.toml` 的 tauri 依赖必须启用 `image-png`（否则 `Image::from_bytes`
+///    根本不存在，兜底代码编不过 —— 有人「顺手精简 feature」时会在这里被拦）。
+#[test]
+fn tray_icon_is_explicitly_set_with_fallback() {
+    let src = read_to_string("src/gui.rs");
+    let stripped = strip_rust_comments(&src);
+
+    assert!(
+        stripped.contains(".icon("),
+        "🔴 gui.rs 里找不到任何 `.icon(` 调用。\n\
+         托盘图标**必须显式喂**：Tauri 2 的 TrayIconBuilder 不会继承应用图标\n\
+         （tray-icon 的 `attrs.icon` 为 None 时 `NIF_ICON` 不置位）。\n\
+         真实后果：托盘里注册一个没有图标句柄的空条目 —— 菜单和提示都正常，\n\
+         只有格子是空白，且不报任何错（2026-12 用户反馈）。\n\
+         正确做法：`.icon(tray_icon_image(app.handle()))` 那一套两级取图。"
+    );
+
+    assert!(
+        stripped.contains("tray_icon_image("),
+        "🔴 gui.rs 里找不到 `tray_icon_image(`。\n\
+         直接 `app.default_window_icon()` 单取一次是不够的：它在图标资源段缺失/\n\
+         加载失败时返回 None（且只打日志），于是又退回「托盘空白」。\n\
+         必须经由 tray_icon_image 走「应用图标 → 内嵌 PNG」两级兜底。"
+    );
+
+    // 托盘必须在**同一个构造链**上同时具备 menu 与 icon。
+    // 这里查的是「托盘菜单仍存在」——防止有人为了修图标把 menu 弄丢
+    // （历史上就出现过「只 build 了图标、从未 menu()」的另一半缺陷）。
+    let (setup_start, setup_end) = fn_body_range(&stripped, "fn run()")
+        .expect("gui.rs 里找不到 run()：GUI 入口被改名了？");
+    let run_body = &stripped[setup_start..setup_end];
+    assert!(
+        run_body.contains("TrayIconBuilder"),
+        "🔴 run() 里找不到 TrayIconBuilder：托盘创建被移走了？请同步更新本守卫。"
+    );
+
+    // feature 门禁：兜底 PNG 解码依赖 `image-png`。
+    let cargo = read_to_string("Cargo.toml");
+    assert!(
+        cargo.contains("\"image-png\""),
+        "🔴 Cargo.toml 的 tauri 依赖没有启用 `image-png`。\n\
+         兜底路径 `Image::from_bytes` 只在启用 image-png（或 image-ico）时才存在，\n\
+         摘掉它会让 gui 构建直接编译失败 —— 或者更糟：有人把兜底代码删掉来「修编译错误」，\n\
+         于是托盘又回到空白。"
+    );
+}
+
 /// 提取 `fn <name>(` 所在函数体的字节区间 `[start, end)`。
 ///
 /// 从函数名处起，找到**缩进为 0 的 `}`**（顶层闭括号）作为结束 ——

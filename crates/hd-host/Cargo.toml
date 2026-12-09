@@ -79,7 +79,14 @@ tokio = { version = "1", features = [
     "fs",
 ] }
 # 可选 GUI 依赖：默认不参与编译。
-tauri = { version = "2", features = ["tray-icon"], optional = true }
+#
+# `image-png`（2026-12 加）：托盘图标必须**显式喂**（不喂就是空白，见 src/gui.rs
+# 的 `tray_icon_image`）。Windows 上首选从 exe 资源段取图标，但那一路依赖
+# `tauri-build` 嵌入的资源段 —— 一旦资源段缺失/加载失败就会退回「空图标」，
+# 用户看到的就是「托盘里一块空白」且没有任何报错。故保留一条**编译期内嵌 PNG**
+# 的兜底：`Image::from_bytes` / `Image::from_path` 只在启用 `image-png`
+# （或 `image-ico`）时才存在，不启用会直接编译失败。
+tauri = { version = "2", features = ["tray-icon", "image-png"], optional = true }
 tauri-plugin-single-instance = { version = "2", optional = true }
 
 # 各平台只启用对应的原生密钥链后端，避免在 Linux 上把 libdbus/openssl 拖进来。

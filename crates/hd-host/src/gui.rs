@@ -846,6 +846,70 @@ pub async fn set_server_base_url(
     Ok(resp)
 }
 
+/// 取托盘图标：**必须显式设置**，否则 Windows 托盘里就是一块空白。
+///
+/// ## 🔴 为什么「不设」= 空白（2026-12 用户反馈的真实缺陷）
+///
+/// 本文件原实现只 `build()` 了 `TrayIconBuilder`，**从未调用 `.icon(...)`**。
+/// 而 Tauri 2 的托盘构造器**不会**自动继承应用图标 —— 它把图标当作一个纯可选
+/// 属性透传给 `tray-icon`：
+///
+/// ```ignore
+/// // tauri/src/image/mod.rs
+/// impl TryFrom<Image<'_>> for tray_icon::Icon { .. }   // 只在 .icon() 时被调用
+/// // tray-icon/src/platform_impl/windows/mod.rs
+/// let hicon = attrs.icon.as_ref().map(|i| i.inner.as_raw_handle());
+/// register_tray_icon(hwnd, internal_id, guid, &hicon, &attrs.tooltip, true);
+/// //                       ↑ None 时 NIF_ICON 不置位 → 只注册一个空占位项
+/// ```
+///
+/// 于是 `Shell_NotifyIconW` 拿到了一个**没有图标句柄**的条目：工具提示与菜单都
+/// 正常（用户左右键都点得通），唯独托盘格子里是一片空白。这个失败是**静默**的
+/// （没有任何 `Err`），所以只能靠「代码里到底有没有 `.icon()`」来守。
+///
+/// ## 两级取图
+///
+/// 1. **应用图标**（首选）：Windows 上 `tauri-build` 把 `icons/icon.ico` 以资源
+///    id `32512`（`WINDOWS_APP_ICON_RESOURCE_ID`）嵌进 exe，`generate_context!`
+///    在进程启动时就从自己的资源段把它读成 `Image`（`image/mod.rs`
+///    `default_window_icon_from_app_icon_resource`）。这条路与 exe 资源同源，
+///    用户改图标只需换 `icons/icon.ico`。
+/// 2. **内嵌 PNG**（兜底）：资源段缺失 / 读取失败时 `default_window_icon()`
+///    返回 `None`（注意：它失败时只会打日志，不会让启动失败）。此时退回
+///    `include_bytes!` 编进二进制的 `icons/32x32.png` —— 它是**编译期**保证存在的，
+///    不受打包流程、`bundle.icon` 配置或构建机环境影响。
+///
+/// ## 为什么兜底用 32x32 而不是 256
+///
+/// Windows 托盘的图标槽位在 100%/150%/200% 缩放下分别是 16/24/32 像素。
+/// 给 32x32 让系统只做「无缩放或整数缩小」；给 256 则由外壳大幅缩采样，边缘
+/// 会糊成一团 —— 用户反馈的正是「看不清/像空白」。
+fn tray_icon_image(app: &tauri::AppHandle) -> Option<tauri::image::Image<'static>> {
+    // 1) 应用图标：与 exe 资源段同源。
+    if let Some(icon) = app.default_window_icon() {
+        // `default_window_icon()` 借用 `app`（生命周期受限），而托盘图标要活到
+        // 应用结束，故必须 `to_owned()` 转成 `'static`（内部是 `Cow::Owned`，
+        // 只做一次 Vec 拷贝，不涉及重新解码）。
+        return Some(icon.clone().to_owned());
+    }
+
+    // 2) 内嵌 PNG 兜底：编译期就在二进制里，不依赖任何运行时路径。
+    match tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
+        Ok(img) => {
+            tracing::warn!(
+                "托盘：应用图标资源不可用，已退回内嵌 32x32 PNG（检查 tauri-build 的图标资源段）"
+            );
+            Some(img)
+        }
+        Err(e) => {
+            // 走到这里说明 `image-png` feature 被摘掉了（Cargo.toml 已强制启用）。
+            // 托盘仍会创建，只是没有图标 —— 至少菜单可用，不让整个启动失败。
+            tracing::error!(error = %e, "托盘：兜底 PNG 解码失败，托盘将显示为空白");
+            None
+        }
+    }
+}
+
 /// 组装并运行 Tauri 应用。
 ///
 /// 顺序有讲究：
@@ -1019,7 +1083,20 @@ pub fn run() -> tauri::Result<()> {
             )
             .map_err(|e| e.to_string())?;
 
-            if let Ok(tray) = tauri::tray::TrayIconBuilder::with_id("main-tray")
+            // 🔴 托盘图标必须显式喂（2026-12 修：托盘里图标显示为空白）。
+            //
+            // `TrayIconBuilder` **不会**自动继承应用图标（见 `tray_icon_image` 文档里的
+            // 源码证据）。此处不调 `.icon(...)` 的后果是托盘注册一个没有图标句柄的
+            // 空条目：菜单与提示都正常，只有格子是空白，且不产生任何错误日志。
+            let tray_builder = tauri::tray::TrayIconBuilder::with_id("main-tray");
+            let tray_builder = match tray_icon_image(app.handle()) {
+                Some(icon) => tray_builder.icon(icon),
+                // 取图失败（理论不可达：兜底 PNG 是编译期内嵌的）→ 仍然建托盘，
+                // 菜单可用。绝不让「图标缺失」升级成「托盘功能不可用」。
+                None => tray_builder,
+            };
+
+            if let Ok(tray) = tray_builder
                 .menu(&tray_menu)
                 // 左键也弹菜单：Windows 上用户分不清左右键，而托盘没有其它左键动作。
                 .show_menu_on_left_click(true)
