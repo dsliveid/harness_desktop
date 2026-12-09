@@ -126,7 +126,8 @@ fn handle_read(
     }
 }
 
-/// 写文件：过 `check_path_for_write_input`（末级可不存在），原子落盘。
+/// 写文件：过 `check_path_for_write_input_creating_parents`（两段式：先归属校验、
+/// 再补建父目录、最后复跑严格四闸），原子落盘。
 fn handle_write(
     policy: &hd_core::Policy,
     req: &WorkspaceInvokePayload,
@@ -150,18 +151,16 @@ fn handle_write(
         );
     }
 
-    // 相对路径归一与四道闸全在 Policy 内（见 handle_read 的说明）。
-    let real = match policy.check_path_for_write_input(Path::new(&req.path)) {
+    // 🔴 两段式闸门（2026-12 修复，顺序不可颠倒）：
+    //   ① 归属校验（最近存在祖先 canonicalize 后必须在 roots 内，只读零副作用）；
+    //   ② 通过后才 create_dir_all（此前版本是「闸门之后建目录」，故父目录缺失时
+    //      永远先被 PathNotFound 打断，那段兜底是死代码）；
+    //   ③ 复跑严格四闸（`..` / 保留名 / ADS / 末级软链越界防护一字不减）。
+    // 实现统一收敛到 Policy，能力代理与 fs_write 直连通路共用同一份安全逻辑。
+    let real = match policy.check_path_for_write_input_creating_parents(Path::new(&req.path)) {
         Ok(real) => real,
         Err(e) => return map_exec_error(&e),
     };
-    // 父目录不存在时创建：能力代理的语义是「相对工作区根的写」，
-    // 而 `.harness/memory/<layer>/` 这类深层目录往往尚未建好。
-    if let Some(parent) = real.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            return err("io", format!("创建父目录 {} 失败：{e}", parent.display()));
-        }
-    }
     // 原子写：与服务端本地实现同样保证「要么完整新内容，要么完整旧内容」。
     // 这里用同步版本（本函数在 spawn_blocking 语义的池子里执行，
     // 且 hd-core 的 atomic_write 是 async——故此处直接实现同步原子替换）。
@@ -613,5 +612,109 @@ mod tests {
             },
         );
         assert!(res.ok, "空 workspace_root 应回落到既有基准：{}", res.error);
+    }
+
+    // ============ 父目录缺失时首次写入（2026-12 死锁修复回归）============
+    //
+    // 缺陷：`handle_write` 先过严格闸门（要求父目录已存在）、**之后**才
+    // `create_dir_all`，于是空工作区首次写 `.harness/todo.json` 必然被
+    // `PathNotFound` 打断，那段兜底是死代码 → todo / create_plan 全挂。
+
+    /// 验收核心：空工作区首次写 `.harness/todo.json` 成功，且磁盘真实出现 `.harness`。
+    #[test]
+    fn write_creates_missing_harness_dir_in_empty_workspace() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = std::sync::Arc::new(hd_core::Policy::new(
+            vec![tmp.path().to_path_buf()],
+            Vec::new(),
+        ));
+        assert!(!tmp.path().join(".harness").exists(), "前提：目录尚不存在");
+
+        let res = handle_write(
+            &policy,
+            &WorkspaceInvokePayload {
+                op: workspace_op::WRITE_FILE.into(),
+                path: ".harness/todo.json".into(),
+                data: base64_encode(b"[]"),
+                ..Default::default()
+            },
+        );
+        assert!(
+            res.ok,
+            "空工作区首次写应成功，实际 code={} err={}",
+            res.code, res.error
+        );
+        assert!(
+            tmp.path().join(".harness").is_dir(),
+            "磁盘上必须真实出现 .harness"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join(".harness").join("todo.json")).expect("落盘"),
+            b"[]"
+        );
+    }
+
+    /// 深层嵌套目录（`.harness/memory/working/x.md`）同样可一次建成。
+    #[test]
+    fn write_creates_deep_missing_dirs() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = std::sync::Arc::new(hd_core::Policy::new(
+            vec![tmp.path().to_path_buf()],
+            Vec::new(),
+        ));
+        let res = handle_write(
+            &policy,
+            &WorkspaceInvokePayload {
+                op: workspace_op::WRITE_FILE.into(),
+                path: ".harness/memory/working/x.md".into(),
+                data: base64_encode(b"hi"),
+                ..Default::default()
+            },
+        );
+        assert!(res.ok, "深层目录首次写应成功：{}", res.error);
+        assert!(tmp.path().join(".harness/memory/working/x.md").is_file());
+    }
+
+    /// 🔴 安全底线：白名单外的父目录必须拒绝，且**不得先建目录**。
+    #[test]
+    fn write_rejects_outside_root_without_creating_dirs() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let policy = std::sync::Arc::new(hd_core::Policy::new(vec![root.clone()], Vec::new()));
+
+        // 绝对形态：根外深层目录（其 `a/b` 尚不存在）
+        let deep = outside.join("a").join("b").join("x.txt");
+        let res = handle_write(
+            &policy,
+            &WorkspaceInvokePayload {
+                op: workspace_op::WRITE_FILE.into(),
+                path: deep.to_string_lossy().into_owned(),
+                data: base64_encode(b"x"),
+                ..Default::default()
+            },
+        );
+        assert!(!res.ok, "根外写入必须拒绝");
+        assert_eq!(res.code, "path_denied", "实际 err={}", res.error);
+        assert!(
+            !outside.join("a").exists(),
+            "🔴 拒绝时绝不得先 create_dir_all"
+        );
+
+        // 相对形态 + `..` 越界：仍拒（两段式不得绕过闸 1）
+        let res = handle_write(
+            &policy,
+            &WorkspaceInvokePayload {
+                op: workspace_op::WRITE_FILE.into(),
+                path: "../outside/a/x.txt".into(),
+                data: base64_encode(b"x"),
+                ..Default::default()
+            },
+        );
+        assert!(!res.ok, "含 .. 的越界路径必须拒绝");
+        assert_eq!(res.code, "path_denied", "实际 err={}", res.error);
+        assert!(!outside.join("a").exists());
     }
 }

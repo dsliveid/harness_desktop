@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use tracing::warn;
 
 use crate::executor::{
-    DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink, SourceTrust,
+    DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, PathGate, ProgressSink,
+    SourceTrust,
 };
 use crate::security::paths::{
     canonical, display_path, has_dotdot_segment, is_within,
@@ -367,9 +368,198 @@ impl Policy {
 
     /// 面向**用户输入**的写路径闸门：先 [`Self::absolutize`]，再
     /// [`Self::check_path_for_write`]。
+    ///
+    /// 🔴 **语义未变**：父目录不存在仍报 `PathNotFound`。要让「父目录缺失时自动补建」，
+    /// 请显式调用 [`Self::check_path_for_write_input_creating_parents`]。
     pub fn check_path_for_write_input(&self, p: &Path) -> Result<PathBuf, ExecError> {
         let abs = self.absolutize(p)?;
         self.check_path_for_write(&abs)
+    }
+
+    /// 面向**用户输入**的写路径闸门（**允许补建缺失的父目录**）：先
+    /// [`Self::absolutize`]，再 [`Self::check_path_for_write_creating_parents`]。
+    ///
+    /// 供 `write_file`（task.dispatch 直连通路）与能力代理 `workspace.invoke` 的
+    /// `write_file` 原语共用，保证两条写通路语义一致（2026-12 语义对齐）。
+    pub fn check_path_for_write_input_creating_parents(
+        &self,
+        p: &Path,
+    ) -> Result<PathBuf, ExecError> {
+        let abs = self.absolutize(p)?;
+        self.check_path_for_write_creating_parents(&abs)
+    }
+
+    /// 面向**用户输入**的写目标**只读预校验**（零副作用）：先 [`Self::absolutize`]，
+    /// 再 [`Self::resolve_existing_ancestor_within_roots`]。
+    ///
+    /// ## 为什么需要它（与上面那个方法的区别，勿合并）
+    ///
+    /// [`Self::check_path_for_write_creating_parents`] 会 `create_dir_all` —— 它是
+    /// **执行面**的闸门，必须紧随真正的写入动作。但 [`crate::security::guard::Guarded`]
+    /// 的「参数路径闸」发生在 `inner.execute()` **之前**，其契约是
+    /// 「任何一道闸失败就整体拒绝，inner 根本不会被调用」，因此**绝不能有副作用**
+    /// （否则「拒绝」变成了一次动盘）。
+    ///
+    /// 本方法只回答「这个写入目标**有资格**被写吗」：末级允许不存在，但最近存在的
+    /// 祖先必须真实落在白名单根内。它不做任何 `create_dir_all`，也不校验末级是否
+    /// 已存在 —— 真正的严格四闸与建目录，仍由 inner（`fs_write` / `workspace_invoke`）
+    /// 在自己的执行路径上完成。
+    ///
+    /// 返回归一后的祖先目录仅供调用方判空，`Guarded` 并不消费它。
+    pub fn preview_write_target_input(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        let abs = self.absolutize(p)?;
+        self.resolve_existing_ancestor_within_roots(&abs)
+    }
+
+    /// 两段式写入闸门：允许「父目录尚不存在」的写，但**归属校验严格早于任何建目录动作**。
+    ///
+    /// ## 为什么必须两段式（2026-12 实测事故）
+    ///
+    /// [`Self::check_path_for_write`] 的闸 3 要求父目录**已存在**。于是新建项目里
+    /// 首次写 `.harness/todo.json` 被 `PathNotFound` 拒掉，治理工具（`todo` /
+    /// `create_plan` / `write_file` 落 `.harness/`）在一个崭新工作区里**全部**不可用。
+    ///
+    /// ## 为什么不能「把 create_dir_all 提到闸门之前」
+    ///
+    /// 那样等于「调用方给一个白名单外的路径，端侧就替它在白名单外把目录建出来」——
+    /// 一次拒绝变成了一次副作用，且副作用发生在授权判定之前。故顺序不可颠倒：
+    ///
+    /// 1. **归属校验（纯只读、零副作用）**：见内部的
+    ///    `resolve_existing_ancestor_within_roots`
+    ///    —— 向上找**最近存在的祖先**（遇软链先解再判、遇悬空软链直接拒），
+    ///    canonicalize 后必须落在 [`Self::roots`] 之内。不满足立即拒绝，
+    ///    此时磁盘上**什么都没有被写过**。
+    /// 2. **建目录**：`create_dir_all(父目录)`。第 1 步已证明容器在根内，
+    ///    且这些中间段都**尚不存在**（不存在的路径不可能是软链），因此建的每一级
+    ///    都必然落在根内。
+    /// 3. **复跑严格四闸**：[`Self::check_path_for_write`] **一字不减** ——
+    ///    `..`、保留名、ADS 冒号、末级是目录、末级软链指向根外，全部照旧被拒。
+    ///    第 1 步只是「允许建目录」的前置条件，不是它的替代品。
+    ///
+    /// ## 与严格方法的关系
+    ///
+    /// [`Self::check_path_for_write`] / [`Self::check_path_for_write_input`] 的语义
+    /// **完全没变**（单测 `write_rejects_missing_parent_dir` 锁定），本方法是
+    /// 「用户输入面」的放宽版，放松的**只有**「父目录必须预先存在」这一条。
+    pub fn check_path_for_write_creating_parents(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        // 第 1 段：归属校验（只读，绝不产生任何副作用）。失败即返回，磁盘零改动。
+        self.resolve_existing_ancestor_within_roots(p)?;
+
+        // 第 2 段：仅在**确实缺目录**时才动盘。父目录已存在（最常见的情形）时
+        // 行为与严格闸门完全一致，不产生任何多余的系统调用。
+        // 注：这里是同步 `create_dir_all`（Policy 是同步 API，两处共用同一份安全逻辑
+        // 才能避免第二份实现漂移）；只在首次新建深层目录时触发，代价是微秒级。
+        let parent = match p.parent() {
+            Some(parent) => parent,
+            // 无父目录（路径以根或 `..` 结尾）：`resolve_..` 已能返回祖先，但这里
+            // 没有可写的末级，按越界拒绝（与严格闸门闸 3 同结论）。
+            None => {
+                return Err(ExecError::PathDenied {
+                    path: p.to_string_lossy().into_owned(),
+                    reason: DenyReason::OutsideRoots,
+                })
+            }
+        };
+        if !parent.is_dir() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Err(ExecError::Io(format!(
+                    "创建父目录 {} 失败：{e}",
+                    parent.display()
+                )));
+            }
+        }
+
+        // 第 3 段：复跑严格四闸（不做任何省略）。
+        self.check_path_for_write(p)
+    }
+
+    /// 向上找出**最近存在且有归属证明**的祖先目录。
+    ///
+    /// 返回该祖先的 canonical 形态（`\\?\` 前缀已剥），已确认落在 [`Self::roots`] 内。
+    ///
+    /// ## 判定顺序（每一步都必须在动盘之前完成）
+    ///
+    /// 1. `..` 段 → 拒绝（与严格闸门闸 1 同判据，且必须早于任何拼接/归一）；
+    /// 2. 非绝对路径 → 拒绝（与闸 2 同判据；相对语义请先过 [`Self::absolutize`]）；
+    /// 3. 白名单为空 → 拒绝（fail-closed）；
+    /// 4. 末级组件非法（NUL / ADS 冒号 / Windows 保留名）→ 拒绝（与闸 3 前的同名检查）；
+    /// 5. 从 `p.parent()` 逐级向上：**先用 `symlink_metadata` 分辨软链**
+    ///    - 普通目录 → 它就是最近存在祖先，跳出；
+    ///    - 软链 → `canonical` 解析：成功且是目录则作为祖先（其真实位置随后判归属，
+    ///      因此「软链指向根外」在这里就变成越界）；**悬空软链直接拒绝**
+    ///      （否则 `create_dir_all` 会顺着悬空链接在根外造目录）；
+    ///    - 存在但不是目录（普通文件等）→ `BadArgs`（无法在其下建文件）；
+    ///    - `NotFound` → 继续向上；
+    ///    - 其它系统错误 → 拒绝（不回显系统细节）；
+    /// 6. 对选中的祖先做 `canonical` + `display_path`，要求 `is_within` 任一白名单根。
+    fn resolve_existing_ancestor_within_roots(&self, p: &Path) -> Result<PathBuf, ExecError> {
+        let deny = |reason: DenyReason| ExecError::PathDenied {
+            path: p.to_string_lossy().into_owned(),
+            reason,
+        };
+
+        // 闸 1：原始输入含 `..` 段一律拒绝（与 check_path / check_path_for_write 同判据）。
+        if has_dotdot_segment(p) {
+            return Err(deny(DenyReason::DotDot));
+        }
+        // 闸 2：必须绝对路径（相对路径请先过 absolutize）。
+        if !p.is_absolute() {
+            return Err(deny(DenyReason::NotAbsolute));
+        }
+        if self.roots.is_empty() {
+            return Err(deny(DenyReason::EmptyRoots));
+        }
+        // 末级组件合法性：与严格闸门同一判据（这里提前到动盘之前）。
+        if !is_writable_component(p.file_name()) {
+            return Err(deny(DenyReason::OutsideRoots));
+        }
+
+        // 从父目录逐级向上，找「最近存在的目录」。
+        let mut cursor = p.parent();
+        let mut found: Option<PathBuf> = None;
+        while let Some(dir) = cursor {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        // 软链：必须能解到真实目录，否则拒绝（悬空链接是逃逸入口）。
+                        match canonical(dir) {
+                            Some(real) if real.is_dir() => {
+                                found = Some(display_path(&real));
+                                break;
+                            }
+                            _ => return Err(deny(DenyReason::OutsideRoots)),
+                        }
+                    }
+                    if !meta.is_dir() {
+                        return Err(ExecError::BadArgs(format!(
+                            "{} 不是目录，无法在其下创建文件",
+                            dir.display()
+                        )));
+                    }
+                    found = Some(dir.to_path_buf());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => cursor = dir.parent(),
+                // 权限不足等：按拒绝处理，不回显系统细节（防信息泄漏）。
+                Err(_) => return Err(deny(DenyReason::OutsideRoots)),
+            }
+        }
+
+        let ancestor = match found {
+            Some(a) => a,
+            // 一路到根都没有存在的目录：无从证明归属，保守拒绝。
+            None => return Err(deny(DenyReason::OutsideRoots)),
+        };
+
+        // 归属判定：祖先必须是真实（解开软链后）落在某个白名单根内的目录。
+        let real = match canonical(&ancestor) {
+            Some(real) => display_path(&real),
+            None => return Err(deny(DenyReason::OutsideRoots)),
+        };
+        if !self.roots.iter().any(|root| is_within(root, &real)) {
+            return Err(deny(DenyReason::OutsideRoots));
+        }
+        Ok(real)
     }
 
     /// 目录的上级，若已到白名单根则返回 `None`。
@@ -619,6 +809,13 @@ impl<E: Executor> Executor for Guarded<E> {
         self.inner.limits()
     }
 
+    /// 必须转发：`Guarded` 可能被再包一层（子 Agent / 测试装配），
+    /// 若不转发就会退化成默认的 [`PathGate::Existing`]，让写入类工具重新被
+    /// 「末级必须存在」误杀（2026-12 事故的复发路径）。
+    fn path_gate(&self) -> PathGate {
+        self.inner.path_gate()
+    }
+
     async fn execute(
         &self,
         ctx: &ExecCtx,
@@ -649,13 +846,26 @@ impl<E: Executor> Executor for Guarded<E> {
         // fs_edit.rs / fs_glob.rs / fs_grep.rs）与 workspace_invoke.rs 早已改用
         // `check_path_input`，本层是唯一的漏网点 —— 口径必须一致。
         //
-        // 🔒 这不扩大授权：`check_path_input = absolutize + check_path`，而 `absolutize`
-        // 只把相对路径拼到白名单首根上**构造候选路径**，自身不做任何安全判定；三闸
-        // （DotDot / 绝对路径 / 组件级归属）随后全跑，`..` 仍在拼接前被拒。
+        // 🚨 2026-12 二次事故（会话 d9763577 新 run：write_file 连挂 4 次）：
+        // 「口径一致」这句话当时被理解成「本层只能有一种闸门」，于是 write_file
+        // 也被套上 `check_path_input`（**要求末级已存在**）。结果新建 `build.sh` /
+        // `run.sh` / `.harness/todo.json` 全部死在预校验，inner 一次都没跑到。
+        // 实测报错是完整文件名（`…/novel_remind_mini/build.sh`），而 inner 的写闸门
+        // 只可能报 parent —— 「报错粒度不一致」就是缺陷藏在预校验层的指纹。
+        // 修法：按 [`Executor::path_gate`] 分派，写入类工具走零副作用的
+        // `preview_write_target_input`（末级允许不存在，祖先须在根内，绝不建目录）。
+        //
+        // 🔒 这不扩大授权：两种闸门都只是「absolutize + 三闸/祖先归属」的只读判定；
+        // `absolutize` 构造候选路径但自身不做安全判定，`..` 仍在拼接前被拒。
         // 另外本层**不消费返回值**（只判 Err），归一后的真实路径由 inner 自己再过一次闸
         // 并拿去 IO，因此「预校验放行的路径」与「实际访问的路径」不会出现两个版本。
+        let gate = self.inner.path_gate();
         for p in Self::collect_path_args(args) {
-            if let Err(e) = self.policy.check_path_input(&p) {
+            let checked = match gate {
+                PathGate::Existing => self.policy.check_path_input(&p),
+                PathGate::WriteTarget => self.policy.preview_write_target_input(&p),
+            };
+            if let Err(e) = checked {
                 self.audit.record(AuditEvent {
                     tool_event_id: ctx.tool_event_id.clone(),
                     tool_name: tool.to_string(),
@@ -776,6 +986,47 @@ mod tests {
         }
     }
 
+    /// 模拟**写入类**工具：`path_gate()` 返回 `WriteTarget`。
+    ///
+    /// 用于锁定 2026-12 二次事故的回归点：`Guarded` 的预校验必须按工具种类
+    /// 分派闸门，写入类工具不得被「末级必须存在」误杀。
+    struct WriteLikeExecutor {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl WriteLikeExecutor {
+        fn new() -> (Self, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Self {
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Executor for WriteLikeExecutor {
+        fn tool_name(&self) -> &'static str {
+            "write_file"
+        }
+
+        fn path_gate(&self) -> PathGate {
+            PathGate::WriteTarget
+        }
+
+        async fn execute(
+            &self,
+            _ctx: &ExecCtx,
+            _args: &serde_json::Value,
+            _sink: &dyn ProgressSink,
+        ) -> Result<ExecOutput, ExecError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ExecOutput::untrusted(json!({"ok": true})))
+        }
+    }
+
     /// 记录审计事件的 sink。
     #[derive(Default)]
     struct RecordingSink {
@@ -796,6 +1047,17 @@ mod tests {
         Arc::new(Policy::new(
             vec![root.to_path_buf()],
             vec!["fs.list".into()],
+        ))
+    }
+
+    /// 允许 `write_file` 的策略（与 `policy_for` 同构，仅工具清单不同）。
+    ///
+    /// `policy_for` 的清单只有 `fs.list`，用它跑写入类用例会先撞工具闸
+    /// （`NotAllowed`）而不是路径闸，无法验证本文件要锁定的事实。
+    fn policy_for_write(root: &Path) -> Arc<Policy> {
+        Arc::new(Policy::new(
+            vec![root.to_path_buf()],
+            vec!["write_file".into()],
         ))
     }
 
@@ -1179,6 +1441,119 @@ mod tests {
         );
     }
 
+    // ============ 两段式写入闸门（允许补建缺失父目录）============
+    //
+    // 安全核心：**归属校验严格早于 create_dir_all**。以下用例逐条钉死
+    // 「补建目录不会变成在白名单外造目录」以及「严格版语义未变」。
+
+    /// 空工作区首次写 `.harness/todo.json` 必须成功，且磁盘上真实出现 `.harness`。
+    /// 这是 2026-12 事故的直接回归用例（此前被 `PathNotFound` 拒掉）。
+    #[test]
+    fn creating_parents_allows_harness_todo_in_empty_workspace() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        assert!(!tmp.path().join(".harness").exists(), "前提：目录尚不存在");
+
+        let real = policy
+            .check_path_for_write_input_creating_parents(Path::new(".harness/todo.json"))
+            .expect("空工作区首次写 .harness/todo.json 应放行");
+        assert!(is_within(tmp.path(), &real), "{real:?}");
+        assert!(
+            tmp.path().join(".harness").is_dir(),
+            "闸门返回后 .harness 必须已被创建"
+        );
+    }
+
+    /// 父目录在**白名单外**：必须拒绝，且**不得**先把目录建出来（拒绝零副作用）。
+    #[test]
+    fn creating_parents_rejects_outside_roots_without_mkdir() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let policy = policy_for(&root);
+
+        let err = policy
+            .check_path_for_write_input_creating_parents(&outside.join("x.txt"))
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        assert!(!outside.join("x.txt").exists());
+
+        // 更深一层：目标目录根本不存在且祖先在根外 —— 也不许替它建。
+        let deep = outside.join("a").join("b").join("x.txt");
+        let err = policy
+            .check_path_for_write_input_creating_parents(&deep)
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        assert!(!outside.join("a").exists(), "拒绝时不得先 create_dir_all");
+    }
+
+    /// 含 `..` 的越界路径仍被拒绝（两段式不得绕过闸 1）。
+    #[test]
+    fn creating_parents_rejects_dotdot_segment() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        // 相对形态
+        let err = policy
+            .check_path_for_write_input_creating_parents(Path::new("../escape/x.txt"))
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        // 绝对形态（已能把 `..` 逃出根）
+        let evil = tmp.path().join("sub").join("..").join("x.txt");
+        let err = policy
+            .check_path_for_write_input_creating_parents(&evil)
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    /// 严格版语义未变：`check_path_for_write_input` 在父目录缺失时仍是 NotFound。
+    #[test]
+    fn strict_input_gate_still_reports_not_found_for_missing_parent() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let policy = policy_for(tmp.path());
+        let err = policy
+            .check_path_for_write_input(Path::new(".harness/todo.json"))
+            .unwrap_err();
+        assert!(
+            matches!(err, ExecError::PathNotFound { .. }),
+            "严格入口不得被放宽：{err:?}"
+        );
+        assert!(
+            !tmp.path().join(".harness").exists(),
+            "严格入口不得产生建目录副作用"
+        );
+    }
+
+    /// 两段式在末级是保留名 / ADS / 已存在目录时仍按严格闸门拒绝（防护一字不减）。
+    #[test]
+    fn creating_parents_keeps_reserved_name_and_dir_target_rejected() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        std::fs::create_dir(tmp.path().join("sub")).expect("mkdir");
+        let policy = policy_for(tmp.path());
+
+        // Windows 保留名作为**末级**文件名：闸 3 前的同名检查在两段式第 1 段就拒。
+        let err = policy
+            .check_path_for_write_input_creating_parents(Path::new("sub/CON"))
+            .expect_err("保留名不得作为写入目标");
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        assert!(!tmp.path().join("sub").join("CON").exists());
+
+        // ADS 冒号形态。
+        let err = policy
+            .check_path_for_write_input_creating_parents(Path::new("sub/a.txt:evil"))
+            .expect_err("ADS 形态不得写入");
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+
+        // 末级是已存在目录：严格闸门报 BadArgs（两段式复跑同一闸门，结论不变）。
+        let dir = tmp.path().join("adir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let err = policy
+            .check_path_for_write_input_creating_parents(&dir)
+            .unwrap_err();
+        assert!(matches!(err, ExecError::BadArgs(_)), "{err:?}");
+    }
+
     #[test]
     fn write_rejects_dotdot_segment() {
         let tmp = tempfile::tempdir().expect("tmpdir");
@@ -1337,6 +1712,91 @@ mod tests {
         let policy = policy_for(&root);
         let err = policy.check_path(&root.join("link")).unwrap_err();
         assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+    }
+
+    /// 🔴 2026-12 二次事故回归（会话 d9763577）：`Guarded` 预校验必须按工具种类分派闸门。
+    ///
+    /// 缺陷形态：`Guarded` 的「② 参数路径闸」一律用 `check_path_input`（要求**末级已存在**），
+    /// 于是 `write_file` **新建**文件（`build.sh` / `run.sh` / `.harness/todo.json`）
+    /// 在 inner 执行之前就被 `path_not_found` 拒掉，且报错路径是**完整文件名**
+    /// （因为闸门取末级），而 inner 的写闸门只可能报 parent —— 这个「报错粒度不一致」
+    /// 就是缺陷藏在预校验层的指纹。
+    #[tokio::test]
+    async fn guarded_write_like_tool_may_create_missing_leaf() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (inner, calls) = WriteLikeExecutor::new();
+        let guarded = Guarded::new(
+            inner,
+            policy_for_write(tmp.path()),
+            Arc::new(RecordingSink::default()) as Arc<dyn AuditSink>,
+        );
+
+        // 末级 build.sh 不存在，父目录（= 根）存在 → 必须放行到 inner。
+        let out = guarded
+            .execute(&ctx(), &json!({"path": "build.sh", "content": "x"}), &NoopSink)
+            .await;
+        assert!(out.is_ok(), "写入类工具新建文件不得被预校验拒绝：{out:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "inner 必须真正被调用（缺陷形态下这里恒为 0）"
+        );
+    }
+
+    /// 同上，但锁死「放宽末级存在性 ≠ 放宽归属」：
+    /// 目标落在白名单**外**时，`WriteTarget` 闸门仍必须拒绝，且 inner 一次都不跑。
+    #[tokio::test]
+    async fn guarded_write_like_tool_still_rejects_outside_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let (inner, calls) = WriteLikeExecutor::new();
+        let guarded = Guarded::new(
+            inner,
+            policy_for_write(&root),
+            Arc::new(RecordingSink::default()) as Arc<dyn AuditSink>,
+        );
+
+        let target = outside.join("evil.sh");
+        let err = guarded
+            .execute(
+                &ctx(),
+                &json!({"path": target.to_string_lossy(), "content": "x"}),
+                &NoopSink,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "白名单外目标绝不允许进入 inner"
+        );
+    }
+
+    /// 反向锁定：**非写入**工具仍必须用「末级存在」闸门。
+    ///
+    /// 若有人日后把默认值改成 `WriteTarget` 图省事，read_file 之类工具
+    /// 就会开始「放行不存在的目标」，把 `path_not_found` 变成更晚、更难懂的错误。
+    #[tokio::test]
+    async fn guarded_read_tool_still_requires_existing_target() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (fake, calls, _seen) = FakeExecutor::new();
+        let guarded = Guarded::new(
+            fake,
+            policy_for(tmp.path()),
+            Arc::new(RecordingSink::default()) as Arc<dyn AuditSink>,
+        );
+
+        let err = guarded
+            .execute(&ctx(), &json!({"path": "ghost.txt"}), &NoopSink)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ExecError::PathNotFound { .. }), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "不存在的目标不得进入 inner");
     }
 
     #[test]

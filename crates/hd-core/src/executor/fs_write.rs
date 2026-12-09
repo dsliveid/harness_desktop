@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use crate::executor::fs_util::{
     self, build_file_diff, normalize_write_content, unified_diff, WRITE_MAX_BYTES,
 };
-use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
+use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, PathGate, ProgressSink};
 use crate::security::guard::Policy;
 use crate::snapshot::SnapshotStore;
 
@@ -102,6 +102,15 @@ impl Executor for WriteFileExecutor {
         }
     }
 
+    /// 🔴 写入目标末级**允许不存在**（`write_file` = 创建或覆盖）。
+    ///
+    /// 若不覆写，`Guarded` 的预校验会退回默认的 [`PathGate::Existing`]，
+    /// 用「目标必须已存在」的闸门把每一次**新建**直接拒掉 —— 2026-12 会话
+    /// d9763577 里 `build.sh` / `run.sh` / `.harness/todo.json` 连续失败即此因。
+    fn path_gate(&self) -> PathGate {
+        PathGate::WriteTarget
+    }
+
     async fn execute(
         &self,
         ctx: &ExecCtx,
@@ -126,9 +135,16 @@ impl Executor for WriteFileExecutor {
             )));
         }
 
-        // 🔴 措施①：写入专用路径闸门（末级可不存在，父目录须在根内）。
-        // `*_input` 版本先做相对路径归一（工作区根拼接），再做四道闸。
-        let real = self.policy.check_path_for_write_input(&raw_path)?;
+        // 🔴 措施①：写入专用路径闸门（两段式，2026-12 对齐能力代理通路）。
+        //
+        // 语义：末级可不存在；父目录缺失时，只要**最近存在的祖先**在白名单根内，
+        // 就补建缺失的父目录（`Policy` 内部顺序：归属校验 → create_dir_all → 复跑严格四闸）。
+        // 修复前这里走严格版 `check_path_for_write_input`，于是一个崭新工作区里
+        // 首次写 `.harness/todo.json` 会被 `PathNotFound` 打断，导致 todo / create_plan
+        // 全部失败（2026-12 实测事故）。
+        let real = self
+            .policy
+            .check_path_for_write_input_creating_parents(&raw_path)?;
         let shown = fs_util::shown(&real);
 
         // 读取旧内容用于 diff 与「是否覆盖」判定。
@@ -239,6 +255,104 @@ mod tests {
     ) -> Result<WriteFileResult, ExecError> {
         let out = exec_of(root).execute(&ctx(), &args, &NoopSink).await?;
         Ok(serde_json::from_value(out.result).expect("结果应可解码"))
+    }
+
+    /// 🔴 **必须走真实 `Guarded` 包装**才能覆盖生产链路。
+    ///
+    /// 2026-12 二次事故的关键教训：上面那些直接调 `exec_of(root).execute(...)` 的用例
+    /// **绕过了 `Guarded`**，于是一个「`Guarded` 预校验把 write_file 新建动作全拒掉」
+    /// 的缺陷在单测里完全看不见（185 个用例全绿，生产链路却 4 连挂）。
+    /// 凡是涉及「预校验 / 闸门 / 白名单」的路径，都必须从 `Guarded` 入口进。
+    async fn write_guarded(
+        root: &std::path::Path,
+        args: serde_json::Value,
+    ) -> Result<WriteFileResult, ExecError> {
+        use crate::security::guard::{AuditSink, Guarded, NullAuditSink};
+
+        let policy = Arc::new(Policy::new(vec![root.to_path_buf()], Vec::new()));
+        let guarded = Guarded::new(
+            WriteFileExecutor::new(Arc::clone(&policy), None),
+            policy,
+            Arc::new(NullAuditSink) as Arc<dyn AuditSink>,
+        );
+        let out = guarded.execute(&ctx(), &args, &NoopSink).await?;
+        Ok(serde_json::from_value(out.result).expect("结果应可解码"))
+    }
+
+    /// 🔴 2026-12 二次事故（会话 d9763577 新 run）：`write_file` 新建文件在**真实链路**
+    /// （经 `Guarded` 预校验）必须成功。
+    ///
+    /// 缺陷形态：`Guarded` 的「② 参数路径闸」一律用 `check_path_input`
+    /// （要求**末级已存在**），而 `write_file` 的语义是「创建**或**覆盖」。
+    /// 于是项目根下新建 `build.sh` / `run.sh` 全部死在预校验，报错路径还是
+    /// **完整文件名**（闸门取末级），而 inner 的写闸门只可能报 parent ——
+    /// 这个「报错粒度不一致」就是缺陷藏在预校验层而非执行层的指纹。
+    #[tokio::test]
+    async fn guarded_write_creates_new_file_at_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+
+        let res = write_guarded(tmp.path(), json!({"path": "build.sh", "content": "echo hi\n"}))
+            .await
+            .expect("经 Guarded 新建根目录文件应成功（缺陷形态下报 path_not_found）");
+        // 回显是**绝对路径**（`shown` 的形态），故校验文件名而非原样字面量。
+        assert!(
+            res.path.ends_with("build.sh"),
+            "回显路径应以 build.sh 结尾，实际 {}",
+            res.path
+        );
+        assert!(!res.overwritten, "新建文件 overwritten 应为 false");
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("build.sh")).expect("read"),
+            "echo hi\n"
+        );
+    }
+
+    /// 同一条真实链路：空工作区首次写 `.harness/todo.json`（父目录也不存在）必须成功。
+    ///
+    /// 与上面分两个用例：上面只考「末级不存在」，这里考「末级 + 父目录都不存在」，
+    /// 两者在缺陷形态下报的都是 path_not_found，但修复点分别是预校验闸门与两段式建目录。
+    #[tokio::test]
+    async fn guarded_write_creates_harness_dir_in_empty_workspace() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        assert!(!tmp.path().join(".harness").exists(), "前提：目录尚不存在");
+
+        write_guarded(
+            tmp.path(),
+            json!({"path": ".harness/todo.json", "content": "[]"}),
+        )
+        .await
+        .expect("经 Guarded 在空工作区写 .harness/todo.json 应成功");
+
+        assert!(
+            tmp.path().join(".harness").is_dir(),
+            "磁盘上必须真实出现 .harness"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".harness").join("todo.json")).expect("read"),
+            "[]"
+        );
+    }
+
+    /// 真实链路下白名单边界仍不得被放宽：根外目标必须拒绝。
+    #[tokio::test]
+    async fn guarded_write_still_rejects_outside_root() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let err = write_guarded(
+            &root,
+            json!({"path": outside.join("evil.sh").to_string_lossy(), "content": "x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        assert!(
+            !outside.join("evil.sh").exists(),
+            "白名单外绝不能产生文件"
+        );
     }
 
     #[tokio::test]
@@ -362,6 +476,49 @@ mod tests {
         .await
         .expect_err("目录不能作为写入目标");
         assert!(matches!(err, ExecError::BadArgs(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn creates_missing_parent_dirs_in_empty_workspace() {
+        // 2026-12 事故回归：task.dispatch 直连写通道此前走严格闸门，
+        // 空工作区首次写 `.harness/todo.json` 会被 PathNotFound 拒掉，
+        // 与能力代理通路语义不一致。现在两侧都补建缺失父目录。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let res = write(
+            tmp.path(),
+            json!({"path": ".harness/todo.json", "content": "[]"}),
+        )
+        .await
+        .expect("空工作区首次写应成功");
+        assert!(
+            tmp.path().join(".harness").is_dir(),
+            "磁盘上必须真实出现 .harness"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(".harness").join("todo.json")).expect("read"),
+            "[]"
+        );
+        assert!(!res.overwritten);
+    }
+
+    #[tokio::test]
+    async fn missing_parent_outside_root_is_rejected_without_mkdir() {
+        // 🔴 两段式不得在白名单外产生任何建目录副作用。
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("work");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        let outside = tmp.path().join("outside").join("a").join("b");
+        let err = write(
+            &root,
+            json!({"path": outside.join("x.txt").to_string_lossy(), "content": "x"}),
+        )
+        .await
+        .expect_err("根外写入必须拒绝");
+        assert!(matches!(err, ExecError::PathDenied { .. }), "{err:?}");
+        assert!(
+            !tmp.path().join("outside").join("a").exists(),
+            "拒绝时绝不得先 create_dir_all"
+        );
     }
 
     #[tokio::test]

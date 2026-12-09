@@ -278,6 +278,28 @@ impl ExecError {
     }
 }
 
+/// `Guarded` 预校验路径参数时该用哪一道闸门。
+///
+/// ## 为什么是「预校验专用」的区分，而不是直接选两个 Policy 方法
+///
+/// `Guarded` 的预校验发生在 [`Executor::execute`] **之前**，其契约是
+/// 「**只判 Err，绝不动盘**」——这是「先校验、后执行」与「边做边查」的分界线。
+/// 因此它**不能**调用 `check_path_for_write_creating_parents`（那个方法会
+/// `create_dir_all`，属于副作用）。本枚举的两种取值都保证零副作用：
+///
+/// - [`PathGate::Existing`]：`check_path_input`（目标必须已存在）——
+///   read_file / list_dir / edit_file / glob / grep 的正确语义；
+/// - [`PathGate::WriteTarget`]：写入目标的**只读归属校验**（末级允许不存在）——
+///   `write_file` 的正确语义。内部只做「最近存在祖先必须在白名单内」，
+///   绝不建目录；真正的建目录仍由 inner 的写闸门在自己过完闸后执行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathGate {
+    /// 目标必须已存在（读/编辑/检索类工具）。
+    Existing,
+    /// 写入目标：末级允许不存在，但最近存在的祖先必须在白名单根内。
+    WriteTarget,
+}
+
 /// 执行器。实现者只关心「怎么做」，不关心「准不准做」（那是 [`crate::security::guard::Guarded`] 的事）。
 #[async_trait]
 pub trait Executor: Send + Sync {
@@ -289,6 +311,28 @@ pub trait Executor: Send + Sync {
     /// 声明默认超时与最大输出；router 会与 deadline 取小值。
     fn limits(&self) -> Limits {
         Limits::default()
+    }
+
+    /// 预校验该用哪种路径闸门（见 [`crate::security::guard::Guarded`] 的「② 参数路径闸」）。
+    ///
+    /// ## 为什么需要这个区分（2026-12 实测事故，勿删）
+    ///
+    /// `Guarded` 会在调用 [`Self::execute`] **之前**先对参数里的路径做一次预校验，
+    /// 契约是「任何一道闸失败就整体拒绝，inner 根本不会被调用」。默认取
+    /// [`PathGate::Existing`]：目标必须**已存在** —— 这对 read_file / list_dir /
+    /// edit_file / glob / grep 都是正确语义。
+    ///
+    /// 但 `write_file` 的语义是「创建**或**覆盖」，末级**天然允许不存在**。
+    /// 修复前本层一律用 `check_path_input`（要求存在），于是：
+    ///
+    /// - 空工作区首次写 `.harness/todo.json` → 预校验直接 `path_not_found`；
+    /// - 新建 `build.sh` / `run.sh` 到项目根 → 同样死在预校验；
+    ///
+    /// 报错路径还是**完整文件名**（因为闸门取的是末级），而 inner 的写闸门只可能
+    /// 报 parent —— 这个「报错粒度不一致」正是缺陷藏在预校验层而非执行层的指纹。
+    /// 结论：写入类工具必须显式覆写本方法返回 [`PathGate::WriteTarget`]。
+    fn path_gate(&self) -> PathGate {
+        PathGate::Existing
     }
 
     /// 执行。实现时**必须**在触达 IO 前校验参数，失败立刻返回，不要「先做了再说」。
