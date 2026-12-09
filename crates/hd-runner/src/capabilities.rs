@@ -69,6 +69,9 @@ const EXPOSED_TOOLS: &[&str] = &[
     // 客户端空间对话里**看不到**这两个工具（代码全绿但功能不可见）。
     "write_file",
     "edit_file",
+    // 删除面（2026-12 新增）：与写入共用 `workspace.write`。
+    // 漏加同样会导致「代码全绿但模型看不到工具」，故必须显式列出。
+    "delete_file",
 ];
 
 /// 🔴 内置工具名清单（**唯一真源派生**，供安装器拒绝「同名覆盖」使用）。
@@ -442,6 +445,39 @@ mod tests {
     }
 
     /* ===== 已装工具清单（plugin:tool:）与配对/hello 同源 ===== */
+
+    /// 🔴 `delete_file` 必须被上报为已装工具（2026-12 新增的能力，漏加即功能不可见）。
+    ///
+    /// 这是一个「代码全绿但功能不可见」的经典陷阱：executor 注册了、测试全过了，
+    /// 但 `EXPOSED_TOOLS` 忘加一行，服务端 `toolview.go` 的已装清单就查不到它，
+    /// 于是客户端空间的对话里模型永远看不到 `delete_file`。
+    #[test]
+    fn hardcoded_delete_file_is_reported_when_registered() {
+        let mut router = empty_router();
+        router.register(NamedTool("delete_file"));
+        let caps = reportable_capabilities(&router);
+
+        // 已装工具条目：带前缀、名精确
+        assert!(
+            caps.iter()
+                .any(|c| c.name == format!("{PLUGIN_TOOL_PREFIX}delete_file")),
+            "delete_file 必须上报 plugin:tool:delete_file，实际 {caps:?}"
+        );
+        // 协议能力：删除与写入共用 workspace.write（不新造 workspace.delete）
+        assert!(
+            caps.iter()
+                .any(|c| c.name == hd_protocol::capability::WORKSPACE_WRITE),
+            "delete_file 应申报 workspace.write，实际 {caps:?}"
+        );
+        // 绝不出现自造词汇（只检查**协议能力**，已装工具条目本来就含工具名）
+        assert!(
+            !caps
+                .iter()
+                .filter(|c| !c.name.starts_with(PLUGIN_TOOL_PREFIX))
+                .any(|c| c.name.contains("delete")),
+            "禁止自造 workspace.delete 之类协议能力名，实际 {caps:?}"
+        );
+    }
 
     /// ① 配对/hello 上报清单里 `plugin:tool:` 条目与协议能力**并存**且互不干扰。
     #[test]

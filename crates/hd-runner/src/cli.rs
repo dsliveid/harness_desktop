@@ -669,6 +669,12 @@ pub fn build_tool_router_with_base(
         std::sync::Arc::clone(&policy),
         Some(std::sync::Arc::clone(&snapshots)),
     ));
+    // delete_file（2026-12 新增）：删除不可逆，必须落快照。
+    // 与 write/edit 共用同一个 SnapshotStore 实例（同 root，无状态，可安全共享）。
+    router.register(hd_core::DeleteFileExecutor::new(
+        std::sync::Arc::clone(&policy),
+        Some(std::sync::Arc::clone(&snapshots)),
+    ));
     router.register(hd_core::EditFileExecutor::new(
         std::sync::Arc::clone(&policy),
         Some(snapshots),
@@ -924,11 +930,14 @@ mod tests {
     #[test]
     fn registered_tool_names_match_server_contract() {
         // 服务端 `internal/plugins/fs/manifest.json` 的全部工具名（真源快照）
-        const SERVER_FS_TOOLS: [&str; 7] = [
+        const SERVER_FS_TOOLS: [&str; 8] = [
             "read_file",
             "list_dir",
             "write_file",
             "edit_file",
+            // 2026-12 新增：模型在会话 d9763577 收尾时如实报告「没有删除工具」，
+            // 残留文件无法清理（移动=复制+删除 也因此无法闭环）。
+            "delete_file",
             "glob",
             "grep",
             "file_outline",

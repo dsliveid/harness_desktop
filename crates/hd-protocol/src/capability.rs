@@ -56,7 +56,9 @@ pub fn capability_for_tool(tool: &str) -> Option<&'static str> {
         "read_file" | "file_outline" => Some(WORKSPACE_READ),
         // 写入面两个工具都真实改动磁盘内容 → workspace.write。
         // 服务端常量已存在（`pkg/toolapi/spec.go:97`），非自造。
-        "write_file" | "edit_file" => Some(WORKSPACE_WRITE),
+        // 删除同样是改动磁盘内容，复用同一协议能力（不新造 workspace.delete —
+        // 服务端词汇表没有该常量，禁止自造）。
+        "write_file" | "edit_file" | "delete_file" => Some(WORKSPACE_WRITE),
         // glob / grep 只返回路径与命中行，不整文件外传，且服务端词汇表没有
         // workspace.search 这类常量（禁止自造），故不申报协议能力 ——
         // 它们仍会出现在 plugin:tool: 已装清单里（服务端据此投影安装态）。

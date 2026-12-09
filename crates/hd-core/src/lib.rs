@@ -20,6 +20,7 @@ pub mod snapshot;
 
 pub use executor::fs::{list_dirs, DirEntry, DirListing, ListDirsExecutor, FS_MAX_DIRS};
 pub use executor::fs_edit::{EditFileExecutor, EditFileResult, EDIT_FILE_ARG_KEYS};
+pub use executor::fs_delete::DeleteFileExecutor;
 pub use executor::fs_glob::{GlobExecutor, GlobResult, DEFAULT_GLOB_LIMIT, MAX_GLOB_DEPTH};
 pub use executor::fs_grep::{GrepExecutor, GrepResult, DEFAULT_GREP_HITS, MAX_CONTEXT_LINES};
 pub use executor::fs_outline::{FileOutlineExecutor, OutlineItem, OutlineResult};

@@ -12,6 +12,7 @@
 //!   由 router 取小（executor 无权给自己放宽）。
 
 pub mod fs;
+pub mod fs_delete;
 pub mod fs_edit;
 pub mod fs_glob;
 pub mod fs_grep;
