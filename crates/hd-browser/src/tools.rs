@@ -50,10 +50,16 @@ pub const BROWSER_TOOL_NAMES: [&str; 6] = [
     "browser_screenshot",
 ];
 
-/// 不落盘时回传 base64 的字符上限（对齐服务端 `tools.go` 的 `maxBase64Len`）。
+/// 历史常量：曾经用于「不落盘时回传 base64 的字符上限」（对齐服务端 `tools.go`
+/// 的 `maxBase64Len`）。
 ///
-/// 超过就不回传整串（一帧塞几 MB base64 会撑爆 WS 且对模型毫无用处），
-/// 改为提示「请传 path 落盘」。
+/// ## 2026-12 起已不参与任何分支
+///
+/// 截图默认落**资产中台**并返回路径文本，不再回传 base64（省 token 且避免撑爆 WS 帧）；
+/// 传 `path` 则直接落盘。也就是说本 crate 已没有任何「回 base64」的出口。
+///
+/// 常量**保留而非删除**：① 服务端 `harness_go` 侧的同名口径仍在，两处对照时需要一个锚点；
+/// ② 它是 `pub` 的，删掉对下游是破坏性变更。新代码不应再引用它。
 pub const MAX_BASE64_CHARS: usize = 200_000;
 
 /// 渲染等待默认值（对齐服务端：text/click/type/screenshot 1500ms，scroll 1200ms）。
@@ -667,27 +673,61 @@ pub struct BrowserScreenshotResult {
     pub mode: String,
     /// PNG 字节数。
     pub bytes: usize,
-    /// 落盘的**工作区相对路径**（未落盘时为 `null`）。
+    /// 落盘的**工作区相对路径**（仅 `path` 逃生口模式有值）。
     pub path: Option<String>,
-    /// 未落盘时回传的 base64（超长时省略）。
+    /// 资产中台落点（默认路径）：CAS 原图绝对路径。
+    pub artifact_path: Option<String>,
+    /// 资产中台落点：缩略图绝对路径。
+    pub thumbnail_path: Option<String>,
+    /// 资产中台落点：SHA-256 内容指纹（hex）。
+    pub hash: Option<String>,
+    /// 🔴 恒为 `None`：截图不再回 base64（省 token）。
+    ///
+    /// 字段**刻意保留**而不是删掉：服务端 / 前端可能按 `base64` 键存在与否分支，
+    /// 突然消失会让「本应省略」变成「解析失败」。留一个恒 null 的键是最小成本兼容。
     pub base64: Option<String>,
 }
 
-/// `browser_screenshot`：截取 PNG；给 `path` 则落盘（走 Policy 写闸门），否则回 base64。
+/// `browser_screenshot`：截取 PNG。
+///
+/// ## 两条落点路径（2026-12 契约变更）
+///
+/// 1. **不传 `path`（新默认）**：落**资产中台**（`<data>/sessions/<sid>/artifacts/`），
+///    返回路径文本 + 内容指纹。截图是 Agent 看页面的**中间产物**，不该进用户代码仓库；
+///    而且它落在工作区白名单之外，Agent 自己的 `glob("**/*.png")` 不会把它扫回来。
+/// 2. **传 `path`（逃生口，保留）**：过 `Policy` 写闸门写进用户指定位置。
+///    这是用户明确要求「把截图存到项目里」的场景，行为保持与改造前一致。
 pub struct BrowserScreenshotExecutor {
     config: BrowserConfig,
     /// 截图落盘必须过写入闸门 —— 与 `write_file` 用同一份 `Policy`。
     policy: Arc<Policy>,
+    /// 资产中台的数据根（`<data>`，其下是 `sessions/<sid>/artifacts`）。
+    ///
+    /// 🔴 必须由宿主用 `default_cap_dir().parent()` 派生（**在工作区白名单之外**），
+    /// 否则本次修复的设计缺陷会以另一种形式复现（截图仍会被自己的 glob 扫到）。
+    data_dir: PathBuf,
 }
 
 impl BrowserScreenshotExecutor {
-    pub fn new(config: BrowserConfig, policy: Arc<Policy>) -> Self {
-        Self { config, policy }
+    /// 显式指定资产数据根（生产装配入口：宿主传 `cap_dir.parent()`）。
+    pub fn new(config: BrowserConfig, policy: Arc<Policy>, data_dir: PathBuf) -> Self {
+        Self {
+            config,
+            policy,
+            data_dir,
+        }
     }
 
-    /// 生产装配：从环境变量读配置 + 共用 Router 的 Policy。
+    /// 生产装配：从环境变量读配置 + 共用 Router 的 Policy + 兜底派生数据根。
+    ///
+    /// `--once` 本地派发这类没有宿主注入的场景走这里；数据根的派生逻辑与
+    /// `hd-runner` 的 `default_cap_dir().parent()` 一致（见 [`crate::artifacts::default_data_dir`]）。
     pub fn from_env(policy: Arc<Policy>) -> Self {
-        Self::new(BrowserConfig::from_env(), policy)
+        Self::new(
+            BrowserConfig::from_env(),
+            policy,
+            crate::artifacts::default_data_dir(),
+        )
     }
 }
 
@@ -807,58 +847,103 @@ impl Executor for BrowserScreenshotExecutor {
 
         let mode = if full_page { "full" } else { "viewport" };
         let mode_cn = if full_page { "整页" } else { "视口" };
+        self.persist_screenshot(ctx, &png, rel, mode, mode_cn, &url)
+            .await
+    }
+}
 
-        // ① 落盘分支：**必须**过 Policy 写闸门（越界拒绝，且补建父目录只在根内发生）。
+impl BrowserScreenshotExecutor {
+    /// 截图落点分派（**与浏览器解耦**，单测可直接喂字节验证而不需要 Chromium）。
+    ///
+    /// 两条分支的契约见类型注释。抽成私有方法的理由：`execute` 里前面的
+    /// 「启动浏览器 + CDP 抓图 + base64 解码」在 CI 上不可能跑（没有 Chromium），
+    /// 而落点逻辑恰恰是本次改造的**全部风险点**，必须能被独立单测覆盖。
+    async fn persist_screenshot(
+        &self,
+        ctx: &ExecCtx,
+        png: &[u8],
+        rel: Option<String>,
+        mode: &str,
+        mode_cn: &str,
+        url: &str,
+    ) -> Result<ExecOutput, ExecError> {
+        // ① `path` 逃生口：**必须**过 Policy 写闸门（越界拒绝，且补建父目录只在根内发生）。
         if let Some(rel) = rel {
             let real = self
                 .policy
                 .check_path_for_write_input_creating_parents(Path::new(&rel))
                 .map_err(|e| fail("browser_screenshot", format!("落盘路径被拒：{e}")))?;
-            tokio::fs::write(&real, &png)
+            tokio::fs::write(&real, png)
                 .await
                 .map_err(|e| fail("browser_screenshot", format!("写文件失败：{e}")))?;
             return Ok(ExecOutput::untrusted(
                 serde_json::to_value(BrowserScreenshotResult {
-                    content: format!(
-                        "已保存{mode_cn}截图（PNG，{} 字节）到 {rel}\n[来源 {url}]",
-                        png.len()
-                    ),
+                    content: format!("已保存{mode_cn}截图（PNG，{} 字节）到 {rel}\n[来源 {url}]", png.len()),
                     mode: mode.to_string(),
                     bytes: png.len(),
                     path: Some(rel),
+                    artifact_path: None,
+                    thumbnail_path: None,
+                    hash: None,
                     base64: None,
                 })
                 .map_err(|e| fail("browser_screenshot", e))?,
             ));
         }
 
-        // ② 不落盘：回 base64，但**超长就省略**并提示用 path（对齐服务端 200k 上限）。
-        let (payload, note) = if b64.len() > MAX_BASE64_CHARS {
+        // ② 新默认：落**资产中台**（会话隔离域，工作区白名单之外），回路径文本而非 base64。
+        //
+        // 会话 ID 缺失时的回落键：`adhoc-<run_id>`。刻意不报错 —— 旧服务端就是不发
+        // 这个键，为此让截图失败等于让「升级端侧」与「升级服务端」强耦合。
+        // 但必须在文案里说明，否则用户会以为截图进了某个会话、实际找不到。
+        let (session_id, session_note) = if ctx.session_id.trim().is_empty() {
             (
-                None,
-                format!(
-                    "{mode_cn}截图（PNG，{} 字节）base64 过长已省略；请传 path 落盘。\nbase64 前缀: {}",
-                    png.len(),
-                    &b64[..MAX_BASE64_CHARS.min(b64.len())]
-                ),
+                format!("adhoc-{}", ctx.run_id),
+                "\n> ⚠️ 未收到会话 ID，截图暂存于临时会话域（不与任何会话关联）。".to_string(),
             )
         } else {
-            (
-                Some(b64.clone()),
-                format!(
-                    "{mode_cn}截图（PNG，{} 字节）base64:\n{b64}\n[来源 {url}]",
-                    png.len()
-                ),
-            )
+            (ctx.session_id.clone(), String::new())
         };
+
+        let art = crate::artifacts::ArtifactManager::store_screenshot(
+            &self.data_dir,
+            &session_id,
+            png,
+            Some("browser"),
+        )
+        .await
+        .map_err(|e| fail("browser_screenshot", format!("截图资产化失败：{e}")))?;
+
+        let orig = art.original_path.display().to_string();
+        let thumb_line = art
+            .thumbnail_path
+            .as_ref()
+            .map(|p| format!("- 缩略图路径: {}\n", p.display()))
+            .unwrap_or_default();
+        let size_kb = png.len().div_ceil(1024);
+        let content = format!(
+            "### 浏览器截图已捕获\n\
+             - 资产快照路径: {orig}\n\
+             {thumb_line}\
+             - 内容指纹(CAS): {hash}\n\
+             - 图像体积: ~{size_kb} KB\n\
+             - 截图模式: {mode_cn}\n\
+             > 需要排查复杂 CSS 排版时，可调用 recognize_image(path=\"{orig}\") 复核。\
+             {session_note}\n\
+             [来源 {url}]",
+            hash = art.hash,
+        );
 
         Ok(ExecOutput::untrusted(
             serde_json::to_value(BrowserScreenshotResult {
-                content: note,
+                content,
                 mode: mode.to_string(),
                 bytes: png.len(),
                 path: None,
-                base64: payload,
+                artifact_path: Some(orig),
+                thumbnail_path: art.thumbnail_path.map(|p| p.display().to_string()),
+                hash: Some(art.hash),
+                base64: None,
             })
             .map_err(|e| fail("browser_screenshot", e))?,
         ))
@@ -985,9 +1070,13 @@ mod tests {
             ),
             (
                 "browser_screenshot",
-                BrowserScreenshotExecutor::new(no_browser_config(), policy)
-                    .execute(&ctx(), &json!({}), &NoopSink)
-                    .await,
+                BrowserScreenshotExecutor::new(
+                    no_browser_config(),
+                    policy,
+                    std::env::temp_dir().join("hd_browser_test_data"),
+                )
+                .execute(&ctx(), &json!({}), &NoopSink)
+                .await,
             ),
         ];
         for (tool, outcome) in outcomes {
@@ -1013,7 +1102,9 @@ mod tests {
         let ex = BrowserScreenshotExecutor::new(
             no_browser_config(),
             Arc::new(Policy::new(Vec::new(), Vec::new())),
+            std::env::temp_dir().join("hd_browser_test_data"),
         );
+
         assert_eq!(ex.path_gate(), PathGate::WriteTarget);
     }
 
@@ -1049,7 +1140,12 @@ mod tests {
         let workspace = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("mkdir");
         let policy = Arc::new(Policy::new(vec![workspace.clone()], Vec::new()));
-        let ex = BrowserScreenshotExecutor::new(no_browser_config(), Arc::clone(&policy));
+        let ex = BrowserScreenshotExecutor::new(
+            no_browser_config(),
+            Arc::clone(&policy),
+            std::env::temp_dir().join("hd_browser_test_data"),
+        );
+
 
         // 直接验证闸门本身（不跑浏览器）：写目标 preview 必须放行 inside、拒绝 outside。
         assert!(policy
@@ -1063,6 +1159,171 @@ mod tests {
         assert!(empty
             .check_path_for_write_input_creating_parents(Path::new("shots/a.png"))
             .is_err());
+    }
+
+    /* ----- 截图落点分派：资产中台 vs 工作区逃生口（不依赖 Chromium） ----- */
+
+    /// 造一张 300x200 PNG（大到足以让缩略图更小）。
+    fn sample_png() -> Vec<u8> {
+        let mut img = image::RgbaImage::new(300, 200);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([(x % 251) as u8, (y % 241) as u8, 40, 255]);
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+        buf.into_inner()
+    }
+
+    /// 🔴 核心回归：**不传 path 时截图落资产中台，且绝不落工作区**。
+    #[tokio::test]
+    async fn screenshot_without_path_goes_to_artifacts_not_workspace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("mkdir");
+        let data_dir = tmp.path().join("data"); // 工作区白名单之外
+
+        let policy = Arc::new(Policy::new(vec![workspace.clone()], Vec::new()));
+        let ex = BrowserScreenshotExecutor::new(
+            no_browser_config(),
+            Arc::clone(&policy),
+            data_dir.clone(),
+        );
+        let png = sample_png();
+        let ctx = ExecCtx::with_timeout("evt-shot", "run-shot", Duration::from_secs(30), 0)
+            .with_session_id("sess-abc");
+
+        let out = ex
+            .persist_screenshot(&ctx, &png, None, "viewport", "视口", "http://127.0.0.1:5611/")
+            .await
+            .expect("资产化落盘必须成功");
+
+        let v = out.result;
+        let artifact = v["artifact_path"].as_str().expect("必须给出资产路径");
+        assert!(v["path"].is_null(), "不传 path 时不该有工作区路径");
+        assert!(v["base64"].is_null(), "截图不再回 base64");
+        assert!(v["hash"].as_str().expect("必须给内容指纹").len() == 64);
+
+        // 落在 <data>/sessions/sess-abc/artifacts/blobs/<h2>/<hash>.png
+        let art_path = Path::new(artifact);
+        assert!(art_path.exists(), "资产文件必须真实存在: {artifact}");
+        let expect_root = data_dir.join("sessions").join("sess-abc").join("artifacts");
+        assert!(
+            art_path.starts_with(&expect_root),
+            "必须落在会话资产域 {expect_root:?}，实际 {art_path:?}"
+        );
+        // 🔴 绝不在工作区里产生任何文件（这正是本次修复的设计缺陷）
+        assert!(
+            !art_path.starts_with(&workspace),
+            "截图绝不能落进用户工作区: {art_path:?}"
+        );
+        let leftovers: Vec<_> = walk_files(&workspace);
+        assert!(leftovers.is_empty(), "工作区必须零残留，实际: {leftovers:?}");
+        // 数据根也不得落在白名单根之下（否则 glob 仍会扫到）
+        assert!(
+            !data_dir.starts_with(&workspace),
+            "资产数据根必须在工作区白名单之外"
+        );
+
+        let content = v["content"].as_str().unwrap();
+        assert!(content.contains("浏览器截图已捕获"), "{content}");
+        assert!(content.contains("内容指纹(CAS)"), "{content}");
+        assert!(content.contains("recognize_image"), "{content}");
+        assert!(
+            !content.contains("未收到会话 ID"),
+            "收到 session_id 时不该出现回落提示: {content}"
+        );
+    }
+
+    /// 会话 ID 缺失 → 回落 `adhoc-<run_id>`，**不报错**，但文案必须说明。
+    #[tokio::test]
+    async fn screenshot_without_session_id_falls_back_to_adhoc_domain() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data_dir = tmp.path().join("data");
+        let policy = Arc::new(Policy::new(Vec::new(), Vec::new()));
+        let ex =
+            BrowserScreenshotExecutor::new(no_browser_config(), policy, data_dir.clone());
+
+        let ctx = ExecCtx::with_timeout("evt", "run-42", Duration::from_secs(30), 0);
+        let out = ex
+            .persist_screenshot(&ctx, &sample_png(), None, "viewport", "视口", "http://x/")
+            .await
+            .expect("缺会话 ID 不该失败");
+
+        let v = out.result;
+        let artifact = Path::new(v["artifact_path"].as_str().unwrap());
+        assert!(artifact.starts_with(
+            data_dir.join("sessions").join("adhoc-run-42").join("artifacts")
+        ));
+        assert!(
+            v["content"].as_str().unwrap().contains("未收到会话 ID"),
+            "回落必须显式告知: {}",
+            v["content"]
+        );
+    }
+
+    /// 🔴 传 path 时仍走 PathGate：越界（工作区之外）必须被拒绝。
+    #[tokio::test]
+    async fn screenshot_with_path_still_enforced_by_policy() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("mkdir");
+        let data_dir = tmp.path().join("data");
+        let policy = Arc::new(Policy::new(vec![workspace.clone()], Vec::new()));
+        let ex = BrowserScreenshotExecutor::new(no_browser_config(), policy, data_dir.clone());
+        let ctx = ExecCtx::with_timeout("evt", "run", Duration::from_secs(30), 0);
+        let png = sample_png();
+
+        // ① 白名单内 → 正常写入，且**不进**资产中台
+        let ok = ex
+            .persist_screenshot(
+                &ctx,
+                &png,
+                Some("shots/login.png".to_string()),
+                "viewport",
+                "视口",
+                "http://x/",
+            )
+            .await
+            .expect("白名单内的相对路径必须放行");
+        assert_eq!(ok.result["path"], "shots/login.png");
+        assert!(ok.result["artifact_path"].is_null(), "逃生口不进资产中台");
+        let written = workspace.join("shots").join("login.png");
+        assert!(written.exists(), "必须真实写进工作区: {written:?}");
+        assert!(!data_dir.exists(), "逃生口模式不该创建资产目录");
+
+        // ② 越界（`..` 上跳）→ 必须在 Policy 层被拒
+        let denied = ex
+            .persist_screenshot(
+                &ctx,
+                &png,
+                Some("../escape.png".to_string()),
+                "viewport",
+                "视口",
+                "http://x/",
+            )
+            .await
+            .expect_err("越界路径必须被拒");
+        assert!(denied.to_string().contains("落盘路径被拒"), "{denied}");
+        assert!(!tmp.path().join("escape.png").exists(), "越界文件不得被创建");
+    }
+
+    /// 递归列举目录下所有文件（仅用于断言「工作区零残留」）。
+    fn walk_files(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /* ----- 纯函数 ----- */

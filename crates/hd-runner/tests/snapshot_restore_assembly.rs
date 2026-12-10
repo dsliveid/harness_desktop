@@ -49,6 +49,8 @@ fn dispatch_payload(
         deadline: now_ms() + 30_000,
         attempt: 1,
         workspace_root: workspace_root.to_string(),
+        // 本套装配测试不涉及会话归属（资产中台另有一组单测覆盖）。
+        session_id: String::new(),
     }
 }
 

@@ -291,7 +291,12 @@ impl Router {
             payload.run_id.clone(),
             remaining,
             payload.attempt,
-        );
+        )
+        // 会话 ID 从派发载荷透传（2026-12）：端侧资产中台（截图 CAS）按它做会话隔离域。
+        // 为空串时不动（executor 自行回落 `adhoc-<run_id>`），**不在此处伪造** ——
+        // 伪造会让「服务端没下发」与「服务端下发了 adhoc-xxx」变得无法区分。
+        .with_session_id(payload.session_id.clone());
+
         // with_timeout 用 Instant::now() + remaining 重算，理论上不会立刻过期；
         // 仍显式复查一次，避免上面两行之间被调度走太久（不变量的双保险）。
         if ctx.is_expired() {
@@ -558,6 +563,8 @@ mod tests {
             attempt: 1,
             // 旧服务端的形态：不带 workspace_root（阶段 C：必须照样能跑）。
             workspace_root: String::new(),
+            // 同理不带 session_id（2026-12 增量）：截图类工具会回落 adhoc 临时会话域。
+            session_id: String::new(),
         }
     }
 

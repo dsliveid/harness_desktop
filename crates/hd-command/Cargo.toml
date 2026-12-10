@@ -67,3 +67,6 @@ windows-sys = { version = "0.52", features = [
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "io-util", "process"] }
+# 集成测试需要真实临时目录（输出上限、进程树回收等用例都依赖它）。
+# 工作区既有依赖（hd-core / hd-runner 已在用），零新增传递依赖。
+tempfile = "3"

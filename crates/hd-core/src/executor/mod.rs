@@ -37,10 +37,27 @@ pub struct ExecCtx {
     pub deadline: Instant,
     /// 重试次数（首次为 0）。重试要能被 executor 感知，才能做「幂等工具直接重放」的判断。
     pub attempt: i32,
+    /// 会话 ID（2026-12 增量）：端侧资产中台按它做**会话隔离域**分区。
+    ///
+    /// ## 为什么放在 ExecCtx 而不是新增一个 trait 方法
+    ///
+    /// 会话属于「这次执行的归属」，与 `run_id` 同层；放 trait 上会让
+    /// 5 个不关心会话的 executor（click/type/scroll/...）也被迫实现它。
+    ///
+    /// ## 语义
+    ///
+    /// 纯**分区键**，不是授权 —— 不参与 `Policy` 任何归属判定。
+    /// 旧服务端不下发时为**空串**，需要它的 executor 自行回落
+    /// （`browser_screenshot` 回落 `adhoc-<run_id>`）。
+    pub session_id: String,
 }
 
 impl ExecCtx {
     /// 以「从现在起 timeout」构造上下文，测试与本地调试用。
+    ///
+    /// `session_id` 刻意**不在签名里**（既有 30+ 调用点会全部被迫改动，
+    /// 而其中绝大多数根本不关心会话）：默认空串，需要的人用
+    /// [`ExecCtx::with_session_id`] 补。
     pub fn with_timeout(
         tool_event_id: impl Into<String>,
         run_id: impl Into<String>,
@@ -52,7 +69,15 @@ impl ExecCtx {
             run_id: run_id.into(),
             deadline: Instant::now() + timeout,
             attempt,
+            session_id: String::new(),
         }
+    }
+
+    /// 填入会话 ID（消费 `self`，便于 `let ctx = ExecCtx::with_timeout(..).with_session_id(..)`）。
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = session_id.into();
+        self
     }
 
     /// 距截止还剩多久；已过期返回 `Duration::ZERO`（而不是 panic 或负数）。

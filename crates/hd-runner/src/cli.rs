@@ -694,9 +694,17 @@ pub fn build_tool_router_with_base(
     // 与本函数共用同一注册入口，禁止另起注册表）；对外申报另需在
     // `capabilities::EXPOSED_TOOLS` 显式加一行，二者由单测防漂移。
     //
-    // ⚠️ `BrowserScreenshotExecutor` 额外需要 `Arc<Policy>`：截图落盘（`path` 参数）
-    // 必须过与 `write_file` 同一份写入闸门。其余 5 个工具不碰磁盘，只持有配置。
+    // ⚠️ `BrowserScreenshotExecutor` 额外需要 `Arc<Policy>` 与**资产数据根**：
+    // 截图默认落资产中台（`path` 逃生口才写工作区，且必须过与 `write_file` 同一份写入闸门）。
     let browser_config = hd_browser::BrowserConfig::from_env();
+    // 资产中台的根：与上面快照仓库**同一套派生逻辑**（`default_cap_dir().parent()`），
+    // 最终落在 `<data>/sessions/<sid>/artifacts`。
+    // 🔴 必须在工作区白名单之外：否则 Agent 自己的 glob/grep 会把历次截图
+    // 当项目文件扫出来 —— 那正是本次要修的设计缺陷（见 hd-browser/src/artifacts.rs）。
+    let browser_data_dir = crate::installer::default_cap_dir()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     router.register(hd_browser::BrowserProbeExecutor::new(
         browser_config.clone(),
     ));
@@ -711,6 +719,7 @@ pub fn build_tool_router_with_base(
     router.register(hd_browser::BrowserScreenshotExecutor::new(
         browser_config,
         std::sync::Arc::clone(&policy),
+        browser_data_dir,
     ));
 
     // 命令执行面（2026-12）：把 run_command 的执行面从服务端下沉到端侧。
@@ -817,6 +826,8 @@ pub fn dispatch_once(
             attempt: 1,
             // 本地单次派发不涉及服务端会话：不设工作区根（沿用 roots 首根）。
             workspace_root: String::new(),
+            // 也不涉及会话归属：截图类工具会回落到 `adhoc-<run_id>` 临时会话域。
+            session_id: String::new(),
         };
 
         let sink = CollectingSink::default();
@@ -1089,6 +1100,7 @@ mod tests {
                 + 30_000,
             attempt: 0,
             workspace_root: String::new(),
+            session_id: String::new(),
         };
         let out = router.dispatch(&payload, &hd_core::NoopSink).await;
         // 未在 exec 白名单 → 必须被 Guarded 的工具闸拒绝（not_allowed）

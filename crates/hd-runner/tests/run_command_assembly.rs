@@ -35,6 +35,7 @@ fn payload(id: &str, args: serde_json::Value, root: &str) -> TaskDispatchPayload
         deadline: now_ms() + 60_000,
         attempt: 1,
         workspace_root: root.to_string(),
+        session_id: String::new(),
     }
 }
 

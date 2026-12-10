@@ -156,6 +156,26 @@ pub struct TaskDispatchPayload {
     /// `Serialize` 是纯增量、不改变任何既有解析语义，也让 Go/Rust 双向门禁可对齐。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workspace_root: String,
+    /// 会话 ID（2026-12 增量可选字段）：端侧资产中台按它做**会话隔离域**
+    /// （`<data>/sessions/<session_id>/artifacts/`）。
+    ///
+    /// ## 语义
+    ///
+    /// 纯**分区键**，不是授权：它不参与 `Policy` 的任何归属判定，只决定截图等中间产物
+    /// 落在哪个会话目录下。服务端由 `sessionID` 透传而来。
+    ///
+    /// ## 向后兼容
+    ///
+    /// `#[serde(default)]`：旧服务端不发这个键时必须照样解析。缺省即空串，
+    /// 端侧回落到 `adhoc-<run_id>` 临时会话域（**不报错**，但会在返回文案里说明）。
+    ///
+    /// ## 🔴 不要塞进 `workspace_root` 复用
+    ///
+    /// 两者是不同维度：`workspace_root` 是端侧机器上的**绝对路径**，
+    /// `session_id` 是**目录名**。混用会让会话目录名变成一条带盘符的路径，
+    /// 在 Windows 上直接创建失败（`:` 是非法字符）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
 }
 
 fn default_attempt() -> i32 {

@@ -1061,6 +1061,7 @@ fn installed_tool_cannot_shadow_builtin_in_production_assembly() {
         },
         attempt: 1,
         workspace_root: String::new(),
+        session_id: String::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

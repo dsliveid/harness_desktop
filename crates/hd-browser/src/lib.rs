@@ -18,19 +18,22 @@
 //!
 //! 1. **探不到浏览器必须显式失败**（[`detector::NO_BROWSER_MESSAGE`]），绝不静默返回空；
 //! 2. **选择器未命中必须显式报错**，绝不「点了但没找到，回成功」；
-//! 3. **截图落盘走 Policy 写入闸门**（[`tools::BrowserScreenshotExecutor`]），
-//!    且 `path_gate()` 覆写为 `WriteTarget` —— 待创建的输出文件天然不存在，
-//!    用默认的 `Existing` 闸门会被预校验误拦成 `fs.path_not_found`。
+//! 3. **截图默认落资产中台，不落工作区**（[`artifacts::ArtifactManager`]）：截图是
+//!    Agent 看页面用的中间产物，不属于用户代码仓库。传 `path` 是显式逃生口，
+//!    此时仍走 `PathGate::WriteTarget` 写入闸门（待创建的输出文件天然不存在，
+//!    用默认的 `Existing` 闸门会被预校验误拦成 `fs.path_not_found`）。
 #![deny(unsafe_code)]
 
+pub mod artifacts;
 pub mod base64;
 pub mod cdp;
 pub mod detector;
 pub mod tools;
 
+pub use artifacts::{ArtifactManager, SessionArtifact};
 pub use cdp::CdpSession;
 pub use detector::{probe, BrowserConfig, NO_BROWSER_MESSAGE};
 pub use tools::{
     BrowserClickExecutor, BrowserProbeExecutor, BrowserScreenshotExecutor, BrowserScrollExecutor,
-    BrowserTextExecutor, BrowserTypeExecutor, BROWSER_TOOL_NAMES, MAX_BASE64_CHARS,
+    BrowserTextExecutor, BrowserTypeExecutor, BROWSER_TOOL_NAMES,
 };

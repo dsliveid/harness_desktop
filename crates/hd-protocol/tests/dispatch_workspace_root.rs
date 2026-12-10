@@ -102,3 +102,52 @@ fn dispatch_payload_is_both_deserialize_and_serialize() {
     assert_de::<TaskDispatchPayload>();
     assert_ser::<TaskDispatchPayload>();
 }
+
+/* ============ 2026-12：`session_id`（截图资产化会话隔离域） ============ */
+
+/// 🔴 旧服务端不发 `session_id`（本次新增字段）时必须照样解析成功。
+///
+/// 与 `workspace_root` 同一条兼容底线，但后果不同：缺 `workspace_root` 只是「不设默认起点」；
+/// 缺 `session_id` 会让截图落进端侧的 `adhoc-<run_id>` 临时域 —— 功能可用但会话归属丢失，
+/// 所以必须在协议层钉死「缺键可解析」，端侧再自行回落 + 文案告知。
+#[test]
+fn old_server_payload_without_session_id_still_parses() {
+    let raw = r#"{
+        "run_id":"run_4",
+        "tool_event_id":"te_4",
+        "tool_name":"browser_screenshot",
+        "args":{},
+        "deadline":1765000000000,
+        "attempt":1
+    }"#;
+    let p: TaskDispatchPayload =
+        serde_json::from_str(raw).expect("缺 session_id 键必须可解析");
+    assert_eq!(p.session_id, "", "缺键时 serde(default) 给出空串");
+}
+
+/// 新服务端下发 `session_id` 时原样取到；空串序列化时省略键（对齐 Go omitempty）。
+#[test]
+fn session_id_round_trips_and_empty_is_omitted() {
+    let raw = r#"{
+        "run_id":"run_5",
+        "tool_event_id":"te_5",
+        "tool_name":"browser_screenshot",
+        "deadline":1765000000000,
+        "session_id":"sess-abc-123"
+    }"#;
+    let p: TaskDispatchPayload = serde_json::from_str(raw).expect("解析");
+    assert_eq!(p.session_id, "sess-abc-123");
+    let v = serde_json::to_value(&p).expect("序列化");
+    assert_eq!(v["session_id"], serde_json::json!("sess-abc-123"));
+
+    let empty: TaskDispatchPayload = serde_json::from_str(
+        r#"{"run_id":"r","tool_event_id":"t","tool_name":"glob","deadline":1}"#,
+    )
+    .expect("解析");
+    let v2 = serde_json::to_value(&empty).expect("序列化");
+    assert!(
+        v2.get("session_id").is_none(),
+        "空串必须省略该键（对齐 Go omitempty）：{v2}"
+    );
+}
+

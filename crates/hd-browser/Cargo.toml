@@ -43,6 +43,21 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls",
 ] }
 
+# ---- 截图资产中台（artifacts.rs，2026-12）新增两项，均已在工作区依赖树内 ----
+#
+# `sha2`：CAS 内容寻址要算 SHA-256。hd-runner 已在用，**零新增传递依赖**。
+sha2 = "0.10"
+#
+# `image`：240px 缩略图。**体积权衡已定案**（详见 src/artifacts.rs 模块注释）：
+# - `default-features = false` + 只开 `png` —— 端侧截图恒为 PNG
+#   （CDP `Page.captureScreenshot` 传的是 `format: "png"`），
+#   jpeg/webp/gif/tiff 等解码器与全部编码器都不编进来，这是本 crate 里
+#   唯一一个会明显影响分发体积的依赖，故把特性面压到最小；
+# - 缩略图**恒以 PNG 编码**，不为 jpeg 编码器再拖一个依赖树；
+# - `uuid` 刻意不引：`SessionArtifact.id` 用 `"{毫秒时间戳}-{hash 前 8 位}"` 生成，
+#   端侧分发包体积是硬指标（见 artifacts.rs 顶部注释）。
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [dev-dependencies]
 tokio = { version = "1", features = [
     "rt",
