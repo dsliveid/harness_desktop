@@ -56,6 +56,15 @@ pub struct Router {
     audit: Arc<dyn AuditSink>,
     /// 幂等缓存：断线重派只回放不重跑。
     store: Arc<IdempotStore>,
+    /// 端侧快照仓库（2026-12 阶段 B：跨端回滚）。
+    ///
+    /// `None` = 该 Router 未装配快照能力（测试桩、`--once` 精简路径等）。
+    /// 装配需由宿主经 [`Router::set_snapshots`] 注入，**不放进 `register` 签名**：
+    /// 后者有十几个既有调用点，加参数等于全量改动且大多传 `None`。
+    ///
+    /// 🔴 它只提供「怎么写回磁盘」的能力，**不是**授权：恢复仍必须过
+    /// `SnapshotStore::restore_checked_sync` 的路径一致性与 `Policy` 写闸门。
+    snapshots: Option<Arc<hd_core::SnapshotStore>>,
 }
 
 impl std::fmt::Debug for Router {
@@ -66,6 +75,7 @@ impl std::fmt::Debug for Router {
         f.debug_struct("Router")
             .field("tools", &names)
             .field("store", &self.store)
+            .field("snapshots", &self.snapshots.as_ref().map(|s| s.root()))
             .finish_non_exhaustive()
     }
 }
@@ -78,6 +88,8 @@ impl Router {
             policy,
             audit,
             store,
+            // 默认不装配：快照根需由宿主按自己的 state 目录决定，不能在这里猜。
+            snapshots: None,
         }
     }
 
@@ -139,6 +151,23 @@ impl Router {
     /// 安全策略（上层拼工作区菜单/白名单根时要用）。
     pub fn policy(&self) -> &Arc<Policy> {
         &self.policy
+    }
+
+    /// 装配端侧快照仓库（2026-12 阶段 B）。
+    ///
+    /// 由 [`crate::cli::build_tool_router_with_base`] 在装配写入面 executor 之后调用，
+    /// 与它们**共用同一个 `Arc<SnapshotStore>`**：快照根唯一、内容读写同源，
+    /// 否则「写时落在这、恢复时读那」就是必然的 `读取快照内容失败`。
+    ///
+    /// 🔴 刻意不并进 `register`：`register` 有十几个既有调用点与测试，
+    /// 加参数会全量改动且其中大多传 `None`；且「装配能力」与「注册工具」是两件事。
+    pub fn set_snapshots(&mut self, s: Arc<hd_core::SnapshotStore>) {
+        self.snapshots = Some(s);
+    }
+
+    /// 取端侧快照仓库。`None` = 未装配（调用方应回 `unsupported`，而不是静默跳过）。
+    pub fn snapshots(&self) -> Option<&Arc<hd_core::SnapshotStore>> {
+        self.snapshots.as_ref()
     }
 
     /// 把服务端随任务下发的「会话工作区根」应用到 `Policy` 的默认扫描起点（阶段 C，2026-12）。

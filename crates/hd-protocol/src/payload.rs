@@ -319,6 +319,12 @@ pub mod workspace_op {
     pub const WRITE_FILE: &str = "write_file";
     /// 列举目录，只返回条目名。
     pub const LIST: &str = "list";
+    /// 恢复某个端侧快照到 `path`（2026-12 阶段 B：跨端回滚）。
+    ///
+    /// 语义与 `write_file` 相反：把 `snapshot_id` 指向的快照内容写回 `path`。
+    /// 🔴 端侧**必须**走 `SnapshotStore::restore_checked`（路径一致性 + Policy 写闸门
+    /// + skipped 拒绝三闸），绝不能直接信任 meta.json 里的路径 —— 那是越权写盘入口。
+    pub const RESTORE_SNAPSHOT: &str = "restore_snapshot";
 }
 
 /// 能力原语调用请求（服→端）。
@@ -337,6 +343,13 @@ pub struct WorkspaceInvokePayload {
     /// 相对工作区根的路径（空串 = 工作区根本身，仅 list 有意义）。
     #[serde(default)]
     pub path: String,
+    /// 要恢复的端侧快照 ID（仅 `restore_snapshot`，2026-12 阶段 B）。
+    ///
+    /// 与 `path` 配合：`path` 是**调用方声明的期望路径**（端侧据此做路径一致性校验，
+    /// 防 meta.json 被篡改后往任意路径写盘）。空串 = 旧服务端未下发该字段，
+    /// 端侧在 `restore_snapshot` 分支自行报 `bad_args`，其它分支一律忽略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snapshot_id: String,
     /// base64 编码的写入内容（仅 write_file）。
     #[serde(default)]
     pub data: String,

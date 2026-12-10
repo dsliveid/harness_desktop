@@ -198,12 +198,15 @@ impl SnapshotStore {
         serde_json::from_slice(&raw).map_err(|e| format!("解析快照 {id} meta 失败: {e}"))
     }
 
-    /// 把快照内容恢复到原始路径。
+    /// 把快照内容恢复到原始路径（**本地内部用，不过安全闸门**）。
     ///
     /// 语义：
     /// - `existed=false` → 删除写入产生的文件（那次写入是「新建」）；
     /// - `skipped=true` → 拒绝恢复并明确报错（**绝不假装恢复成功**）；
     /// - 其它 → 写回 `content.bin` 的原始字节。
+    ///
+    /// 🚨 **远程/跨端恢复必须用 [`Self::restore_checked`]**：本函数直接信任
+    /// `meta.path` 写盘，而 meta.json 在用户机器上可被篡改。详见该函数注释。
     pub async fn restore(&self, id: &str) -> Result<(), String> {
         let meta = self.meta(id).await?;
         let target = PathBuf::from(&meta.path);
@@ -227,6 +230,165 @@ impl SnapshotStore {
         tokio::fs::write(&target, &data)
             .await
             .map_err(|e| format!("回滚写入失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 读取一条快照的 meta（同步版）。
+    ///
+    /// 与 [`Self::meta`] 语义完全一致，只是用 `std::fs`：跨端恢复走
+    /// `spawn_blocking` 的同步语义池，在那里 `block_on` 一个 async 函数会 panic
+    /// （"Cannot start a runtime from within a runtime"），故必须有一条同步通路。
+    fn meta_sync(&self, id: &str) -> Result<SnapshotMeta, String> {
+        let raw = std::fs::read(self.root.join(id).join("meta.json"))
+            .map_err(|e| format!("读取快照 {id} 失败: {e}"))?;
+        serde_json::from_slice(&raw).map_err(|e| format!("解析快照 {id} meta 失败: {e}"))
+    }
+
+    /// [`Self::restore_checked`] 与 [`Self::restore_checked_sync`] 的**共用前置**：
+    /// 校验 1（路径一致性）+ 校验 2（Policy 写闸门），返回恢复目标绝对路径。
+    ///
+    /// 🔴 抽出来的唯一目的是「两份实现不许漂移」：跨端恢复是越权写盘的高危入口，
+    /// 一旦 async 版收紧、sync 版没跟上（或反之），收紧就只是自我安慰。
+    /// 这里只做纯判定，**不碰磁盘内容**（失败时磁盘零改动）。
+    fn restore_preflight(
+        id: &str,
+        expected_path: &str,
+        meta: &SnapshotMeta,
+        policy: &crate::security::guard::Policy,
+    ) -> Result<PathBuf, String> {
+        // ── 校验 1：路径一致性（仅在调用方给了期望路径时生效）──
+        //
+        // 🚨 关键：端侧 meta.path 记录的是**绝对路径**（commit_baseline 收到什么记什么），
+        // 而服务端只知道**相对路径**（阶段 A 上报的是模型传入的 raw_path）。
+        // 因此不能直接字符串比较，必须先把期望路径按工作区基准归一成绝对路径，
+        // 再与 meta.path 比 —— 否则每一次合法恢复都会被"不一致"误拒。
+        if !expected_path.trim().is_empty() {
+            let want_abs = policy
+                .absolutize(std::path::Path::new(expected_path))
+                .map_err(|e| format!("恢复目标路径无法归一: {e}"))?;
+            let want = normalize_rel(&want_abs.to_string_lossy());
+            let have = normalize_rel(&meta.path);
+            if want != have {
+                return Err(format!(
+                    "快照 {} 记录的路径与请求不一致（记录 {}，请求 {} 归一后为 {}），已拒绝恢复",
+                    id, meta.path, expected_path, want
+                ));
+            }
+        }
+
+        // ── 校验 2：Policy 写闸门（归属判定的唯一真源，不可绕过）──
+        //
+        // 用 `check_path_for_write_input_creating_parents`：恢复语义与写入一致
+        // （末级可不存在——例如快照是「新建文件」时，恢复要删掉它；父目录允许补建）。
+        policy
+            .check_path_for_write_input_creating_parents(std::path::Path::new(&meta.path))
+            .map_err(|e| format!("恢复目标未通过安全闸门: {e}"))
+    }
+
+    /// 把快照恢复到**指定路径**，全程过安全闸门（跨端恢复唯一允许的入口）。
+    ///
+    /// ## 🔴 为什么不能直接复用 `restore`（2026-12 安全评审）
+    ///
+    /// [`Self::restore`] 直接信任 `meta.path` 写盘，风险有二：
+    ///  1. **meta.json 可被篡改**：快照目录在用户机器上，恶意程序/误操作写入
+    ///     伪造的 meta.json（path 指向 `~/.ssh/authorized_keys`）→ restore 照写；
+    ///  2. **工作区根可能变更**：旧快照记录的绝对路径，在会话换工作区后
+    ///     可能已落在白名单之外。
+    ///
+    /// 一旦把 `restore` 直接暴露成远程操作（`workspace.restore_snapshot`），
+    /// 就等于给远端开了一个**不经 Policy 闸门的写盘入口**。这比「没有恢复
+    /// 功能」危险得多。
+    ///
+    /// ## 三道校验（顺序不可调换）
+    ///
+    /// 1. **路径一致性**：`expected_path`（调用方声明的相对路径）与 `meta.path`
+    ///    归一化后必须等价。防止「给一个 ID，就按端侧本地 meta 里的任意路径写盘」。
+    /// 2. **Policy 写闸门**：`check_path_for_write_input_creating_parents`，
+    ///    越界一律拒绝。这是**真正**的归属判定，前一条只是防篡改的补充。
+    /// 3. **skipped 快照拒绝**：文件过大未备份内容时无内容可恢复，必须明确
+    ///    报错而不是假装成功。
+    ///
+    /// `expected_path` 传空串表示「按 meta.path 恢复，但仍必须过闸门」——
+    /// 供服务端未提供路径的旧场景使用（此时跳过第 1 道，第 2 道仍在）。
+    pub async fn restore_checked(
+        &self,
+        id: &str,
+        expected_path: &str,
+        policy: &crate::security::guard::Policy,
+    ) -> Result<(), String> {
+        let meta = self.meta(id).await?;
+
+        // 校验 1（路径一致性）+ 校验 2（Policy 写闸门）与同步版**共用同一份实现**，
+        // 见 `restore_preflight`：跨端恢复是越权写盘入口，两份实现一旦漂移，
+        // 收紧其中一侧就只是自我安慰。
+        let real = Self::restore_preflight(id, expected_path, &meta, policy)?;
+
+        // ── 校验 3 / 执行 ──
+        if !meta.existed {
+            // 快照是「写入前文件不存在」→ 恢复语义是删掉那次新建的文件。
+            match tokio::fs::remove_file(&real).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(format!("回滚删除新文件失败: {e}")),
+            }
+        }
+        if meta.skipped {
+            // 文件过大未备份 → 无内容可恢复。绝不假装成功。
+            return Err(format!(
+                "快照 {id} 未备份内容（{}），无法恢复",
+                meta.skip_reason
+            ));
+        }
+        let data = tokio::fs::read(self.root.join(id).join("content.bin"))
+            .await
+            .map_err(|e| format!("读取快照内容失败: {e}"))?;
+        tokio::fs::write(&real, &data)
+            .await
+            .map_err(|e| format!("恢复写入失败: {e}"))?;
+        Ok(())
+    }
+
+    /// [`Self::restore_checked`] 的**同步版**，语义与三道校验**完全一致**。
+    ///
+    /// ## 为什么必须有一条同步通路
+    ///
+    /// 跨端恢复的入口是 `hd-runner::workspace_invoke::handle_workspace_invoke`，它是
+    /// **同步函数**（跑在 `spawn_blocking` 语义的池子里）。在那里调
+    /// `tokio::runtime::Handle::current().block_on(..)` 会 panic
+    /// （"Cannot start a runtime from within a runtime"）——这不是风格问题，是必然崩。
+    ///
+    /// 因此本函数用 `std::fs` 实现同一套逻辑，并**复用** [`Self::restore_preflight`]
+    /// 做校验 1/2：任何一侧的安全收紧都自动对另一侧生效，不存在漂移窗口。
+    ///
+    /// ## 与 async 版的差异
+    ///
+    /// **只有 IO 方式**（tokio::fs → std::fs）。校验顺序、错误文案、磁盘语义
+    /// （existed=false 时删除、skipped 拒绝、失败时零改动）逐字保持一致。
+    pub fn restore_checked_sync(
+        &self,
+        id: &str,
+        expected_path: &str,
+        policy: &crate::security::guard::Policy,
+    ) -> Result<(), String> {
+        let meta = self.meta_sync(id)?;
+        let real = Self::restore_preflight(id, expected_path, &meta, policy)?;
+
+        if !meta.existed {
+            match std::fs::remove_file(&real) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(format!("回滚删除新文件失败: {e}")),
+            }
+        }
+        if meta.skipped {
+            return Err(format!(
+                "快照 {id} 未备份内容（{}），无法恢复",
+                meta.skip_reason
+            ));
+        }
+        let data = std::fs::read(self.root.join(id).join("content.bin"))
+            .map_err(|e| format!("读取快照内容失败: {e}"))?;
+        std::fs::write(&real, &data).map_err(|e| format!("恢复写入失败: {e}"))?;
         Ok(())
     }
 
@@ -404,6 +566,57 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 路径归一化，用于「记录路径 vs 请求路径」的一致性比较。
+///
+/// ## 为什么不能直接字符串相等
+///
+/// 同一个文件的写法可能不同：
+/// - 分隔符：`a/b/c` vs `a\b\c`（Windows 上模型常混用）
+/// - 冗余 `./` 段：`./a.txt`、`x/./y.txt`（`Policy::absolutize` 拼接后会产出这种形态）
+/// - 冗余分隔符：`a//b` vs `a/b`
+/// - 尾部斜杠：`a/` vs `a`
+///
+/// 直接 `==` 会把这些**等价路径**判成不一致，导致合法恢复被误拒。
+///
+/// ## 归一化规则（保守，不做危险简化）
+///
+/// - 统一分隔符为 `/`
+/// - 压缩连续分隔符
+/// - 去掉**所有** `.` 段（`.` 自我指涉，不影响目标）
+/// - 去尾斜杠
+///
+/// 🚨 **不处理 `..`**：含 `..` 的路径保留原样参与比较 —— 它本来就该被
+/// Policy 闸门拒绝（见 `restore_checked` 的校验 2），这里不做"帮它规范化"
+/// 的好心，那会让穿越意图在比较阶段就被抹平。
+fn normalize_rel(p: &str) -> String {
+    let s = p.trim().replace('\\', "/");
+    // 先去重连续分隔符，便于按段处理
+    let mut compact = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for ch in s.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                compact.push(ch);
+            }
+            prev_slash = true;
+        } else {
+            compact.push(ch);
+            prev_slash = false;
+        }
+    }
+    // 逐段过滤掉 "."（保留 ".."，它必须留给闸门判）
+    let segs: Vec<&str> = compact
+        .split('/')
+        .filter(|seg| *seg != ".")
+        .collect();
+    let mut out = segs.join("/");
+    // 去尾斜杠（`a/` 与 `a` 等价）
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +625,14 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmpdir");
         let store = Arc::new(SnapshotStore::new(tmp.path().join("snapshots")));
         (tmp, store)
+    }
+
+    /// 造一个以 `root` 为唯一白名单根的 Policy（供 restore_checked 的闸门测试用）。
+    ///
+    /// 不复用 `security::guard::tests::policy_for`：那是另一个模块的私有测试帮手，
+    /// 跨模块引用会迫使它变 pub（只为测试放宽可见性不值得）。
+    fn policy_for(root: &std::path::Path) -> crate::security::guard::Policy {
+        crate::security::guard::Policy::new(vec![root.to_path_buf()], Vec::new())
     }
 
     #[tokio::test]
@@ -499,6 +720,259 @@ mod tests {
         assert_eq!(left.len(), 2, "应只保留最新 2 条，实际 {left:?}");
         // 最新的两条必须还在
         assert!(left.contains(&ids[2]) && left.contains(&ids[3]), "{left:?}");
+    }
+
+    // ============ restore_checked：跨端恢复的安全闸门（2026-12 阶段 B）============
+
+    /// 🔴 正常路径：内容真实恢复，且全程过闸门。
+    #[tokio::test]
+    async fn restore_checked_restores_content() {
+        let (tmp, store) = store().await;
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let id = store.commit_baseline("write_file", &f).await.expect("baseline");
+
+        // 模拟被写坏
+        std::fs::write(&f, b"broken").expect("simulate");
+
+        let policy = policy_for(tmp.path());
+        store
+            .restore_checked(&id, "a.txt", &policy)
+            .await
+            .expect("正常恢复应成功");
+
+        assert_eq!(
+            std::fs::read_to_string(&f).expect("read"),
+            "original",
+            "必须逐字节恢复到写入前"
+        );
+    }
+
+    /// 🔴 路径不一致 → 拒绝，且**磁盘零改动**。
+    ///
+    /// 这是防篡改的核心：攻击者若能改 meta.json 的 path，就能让端侧往任意
+    /// 路径写快照内容。请求里带 expected_path 后，不一致就被拦在这里。
+    #[tokio::test]
+    async fn restore_checked_rejects_path_mismatch() {
+        let (tmp, store) = store().await;
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let id = store.commit_baseline("write_file", &f).await.expect("baseline");
+        std::fs::write(&f, b"broken").expect("simulate");
+
+        let policy = policy_for(tmp.path());
+        let err = store
+            .restore_checked(&id, "other.txt", &policy)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("不一致"),
+            "路径不一致应明确拒绝，实际: {err}"
+        );
+        // 关键：拒绝时磁盘必须保持原样
+        assert_eq!(
+            std::fs::read_to_string(&f).expect("read"),
+            "broken",
+            "拒绝恢复时磁盘必须零改动"
+        );
+    }
+
+    /// 🔴 目标在工作区外 → 闸门拒绝，且**磁盘零改动**。
+    ///
+    /// 构造手法：把 meta.json 的 path 改成工作区外的绝对路径（模拟被篡改），
+    /// 同时 expected_path 传空串绕过第一道校验 —— 只剩 Policy 闸门这一道，
+    /// 必须由它拦住。
+    #[tokio::test]
+    async fn restore_checked_rejects_outside_root() {
+        let (tmp, store) = store().await;
+        let root = tmp.path().join("work");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        let f = root.join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let id = store.commit_baseline("write_file", &f).await.expect("baseline");
+
+        // 篡改 meta.path 指向工作区外
+        let outside = tmp.path().join("outside-secret.txt");
+        std::fs::write(&outside, b"secret").expect("seed outside");
+        let meta_path = store.root().join(&id).join("meta.json");
+        let raw = std::fs::read_to_string(&meta_path).expect("read meta");
+        let mut meta: SnapshotMeta = serde_json::from_str(&raw).expect("parse");
+        meta.path = outside.to_string_lossy().into_owned();
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).expect("ser")).expect("write meta");
+
+        let policy = policy_for(&root);
+        // expected_path 传空 → 跳过一致性校验，只剩闸门
+        let err = store
+            .restore_checked(&id, "", &policy)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("安全闸门"),
+            "工作区外目标必须被 Policy 闸门拒绝，实际: {err}"
+        );
+        // 关键：越界目标内容不得被覆盖
+        assert_eq!(
+            std::fs::read_to_string(&outside).expect("read"),
+            "secret",
+            "越界文件绝不能被写入"
+        );
+    }
+
+    /// 等价路径写法应被接受（分隔符 / `./` 前缀 / 尾斜杠差异不应误拒）。
+    ///
+    /// 注意：端侧 meta.path 记的是**绝对路径**，所以这里不改 meta，
+    /// 而是用「等价写法的相对路径」去请求 —— 归一后应全部命中同一个绝对路径。
+    #[tokio::test]
+    async fn restore_checked_accepts_equivalent_path_spellings() {
+        let (tmp, store) = store().await;
+        let dir = tmp.path().join("sub");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+
+        // meta.path = 绝对路径（commit_baseline 的自然行为）
+        let id = store.commit_baseline("write_file", &f).await.expect("baseline");
+        let policy = policy_for(tmp.path());
+
+        // 同一目标的不同相对写法，归一后都应是同一个绝对路径
+        for spelling in [
+            "sub/a.txt",
+            "./sub/a.txt",
+            "sub\\a.txt",
+            "sub//a.txt",
+        ] {
+            std::fs::write(&f, b"broken").expect("simulate");
+            let r = store.restore_checked(&id, spelling, &policy).await;
+            assert!(r.is_ok(), "等价写法 {spelling:?} 不应被误拒: {r:?}");
+            assert_eq!(
+                std::fs::read_to_string(&f).expect("read"),
+                "original",
+                "写法 {spelling:?} 应真实恢复内容"
+            );
+        }
+    }
+
+    // ============ restore_checked_sync：同一套闸门的同步通路（2026-12 阶段 B）============
+    //
+    // 跨端恢复的入口在 `spawn_blocking` 语义池里（同步上下文），在那里 `block_on`
+    // 会 panic，故必须有一条同步通路。以下用例锁定它**与 async 版同闸门同语义**。
+
+    /// 🔴 同步版正常路径：内容真实恢复。
+    #[test]
+    fn restore_checked_sync_restores_content() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let store = SnapshotStore::new(tmp.path().join("snapshots"));
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let id = rt.block_on(store.commit_baseline("write_file", &f)).expect("baseline");
+
+        std::fs::write(&f, b"broken").expect("simulate");
+        let policy = policy_for(tmp.path());
+        store
+            .restore_checked_sync(&id, "a.txt", &policy)
+            .expect("同步恢复应成功");
+        assert_eq!(
+            std::fs::read_to_string(&f).expect("read"),
+            "original",
+            "同步版必须逐字节恢复到写入前"
+        );
+    }
+
+    /// 🔴 同步版路径不一致 → 拒绝，且磁盘零改动（与 async 版同文案）。
+    #[test]
+    fn restore_checked_sync_rejects_path_mismatch() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let store = SnapshotStore::new(tmp.path().join("snapshots"));
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let id = rt.block_on(store.commit_baseline("write_file", &f)).expect("baseline");
+        std::fs::write(&f, b"broken").expect("simulate");
+
+        let policy = policy_for(tmp.path());
+        let err = store
+            .restore_checked_sync(&id, "other.txt", &policy)
+            .unwrap_err();
+        assert!(err.contains("不一致"), "路径不一致应明确拒绝，实际: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&f).expect("read"),
+            "broken",
+            "拒绝恢复时磁盘必须零改动"
+        );
+    }
+
+    /// skipped 快照（文件过大未备份）→ 明确报错，绝不假装成功。
+    #[tokio::test]
+    async fn restore_checked_rejects_skipped_snapshot() {
+        let (tmp, store) = store().await;
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let id = store.commit_baseline("write_file", &f).await.expect("baseline");
+
+        // 人为把 meta 标成 skipped（模拟文件过大未备份）
+        let meta_path = store.root().join(&id).join("meta.json");
+        let raw = std::fs::read_to_string(&meta_path).expect("read meta");
+        let mut meta: SnapshotMeta = serde_json::from_str(&raw).expect("parse");
+        meta.skipped = true;
+        meta.skip_reason = "文件过大".into();
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).expect("ser")).expect("write meta");
+
+        let policy = policy_for(tmp.path());
+        let err = store
+            .restore_checked(&id, "a.txt", &policy)
+            .await
+            .unwrap_err();
+        assert!(err.contains("未备份"), "skipped 快照应明确报不可恢复: {err}");
+    }
+
+    /// 快照不存在（已被 TTL/条数淘汰）→ 报错，不静默成功。
+    #[tokio::test]
+    async fn restore_checked_missing_snapshot_errors() {
+        let (tmp, store) = store().await;
+        let policy = policy_for(tmp.path());
+        let err = store
+            .restore_checked("no-such-snapshot", "a.txt", &policy)
+            .await
+            .unwrap_err();
+        assert!(err.contains("读取快照"), "缺失快照应明确报错: {err}");
+    }
+
+    /// existed=false 的快照（那次写入是新建）→ 恢复语义是删除该文件。
+    #[tokio::test]
+    async fn restore_checked_deletes_file_that_was_new() {
+        let (tmp, store) = store().await;
+        let f = tmp.path().join("new.txt");
+        // 文件不存在时建快照 → existed=false
+        let id = store.commit_baseline("write_file", &f).await.expect("baseline");
+        // 模拟那次写入真的创建了文件
+        std::fs::write(&f, b"created").expect("simulate create");
+
+        let policy = policy_for(tmp.path());
+        store
+            .restore_checked(&id, "new.txt", &policy)
+            .await
+            .expect("恢复应成功");
+
+        assert!(!f.exists(), "existed=false 的快照恢复语义是删除该文件");
+    }
+
+    /// 归一化辅助函数自身的行为（含"不处理 .."这条安全约定）。
+    #[test]
+    fn normalize_rel_keeps_dotdot() {
+        assert_eq!(normalize_rel("a/b"), "a/b");
+        assert_eq!(normalize_rel("a\\b"), "a/b");
+        assert_eq!(normalize_rel("./a/b"), "a/b");
+        assert_eq!(normalize_rel("a//b"), "a/b");
+        assert_eq!(normalize_rel("a/b/"), "a/b");
+        // 🚨 .. 必须保留：它该由 Policy 闸门拒绝，不能在比较阶段被抹平
+        assert_eq!(normalize_rel("../etc/passwd"), "../etc/passwd");
     }
 
     #[tokio::test]

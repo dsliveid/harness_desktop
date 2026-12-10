@@ -98,6 +98,7 @@ pub fn handle_workspace_invoke(
         workspace_op::READ_FILE => handle_read(policy.as_ref(), req),
         workspace_op::WRITE_FILE => handle_write(policy.as_ref(), req),
         workspace_op::LIST => handle_list(policy.as_ref(), req),
+        workspace_op::RESTORE_SNAPSHOT => handle_restore_snapshot(router, policy.as_ref(), req),
         other => {
             warn!(op = %other, "收到未知的 workspace.invoke 操作");
             err("bad_args", format!("未知的工作区能力操作：{other}"))
@@ -199,6 +200,73 @@ fn handle_list(
         entries,
         ok: true,
         ..Default::default()
+    }
+}
+
+/// 恢复端侧快照到 `path`（2026-12 阶段 B：跨端回滚）。
+///
+/// ## 为什么这里必须是**同步**实现
+///
+/// 本函数由 [`handle_workspace_invoke`] 调用，而后者在 `spawn_blocking` 语义的
+/// 同步池里执行。在那里 `Handle::current().block_on(..)` 会 panic
+/// （"Cannot start a runtime from within a runtime"）—— 故走
+/// [`hd_core::SnapshotStore::restore_checked_sync`]（与 async 版共用同一 `restore_preflight`）。
+///
+/// ## 🔴 安全：唯一允许的恢复入口
+///
+/// **绝不**调用 `SnapshotStore::restore`（它直接信任 meta.json 里的 path 写盘，
+/// 等于给远端开一个不经 Policy 闸门的写盘入口）。`restore_checked_sync` 会做
+/// ① 路径一致性 ② Policy 写闸门 ③ skipped 拒绝。
+///
+/// ## 失败分类（服务端据此映射 apperr）
+///
+/// 文案匹配而非新增错误类型：`restore_checked*` 返回 `Result<(), String>` 是既有契约，
+/// 为分类再引入枚举会牵动 hd-core 的公开 API。三条关键词分别是：
+/// - "不一致" / "安全闸门" → `path_denied`（这是**越权/篡改**信号，必须显式区分）
+/// - "未备份" / "缺少" → `bad_args`（快照存在但内容不可恢复 / 未找到）
+/// - 其它 → `io`
+fn handle_restore_snapshot(
+    router: &Arc<Router>,
+    policy: &hd_core::Policy,
+    req: &WorkspaceInvokePayload,
+) -> WorkspaceInvokeResultPayload {
+    // 未装配快照仓库：明确回 unsupported，让服务端快速失败而非猜「是不是重试就好」。
+    let Some(store) = router.snapshots() else {
+        return err("unsupported", "该设备未装配快照能力");
+    };
+    let id = req.snapshot_id.trim();
+    if id.is_empty() {
+        return err("bad_args", "restore_snapshot 缺少 snapshot_id");
+    }
+
+    // `path` 为空串是合法入参（旧服务端）：跳过一致性校验，但 Policy 闸门仍在。
+    let target = req.path.trim();
+    match store.restore_checked_sync(id, target, policy) {
+        Ok(()) => {
+            // 恢复后的字节数：读回真实文件大小而非猜 meta.size
+            // （existed=false 时 meta.size=0，而恢复语义是「删除」，故此处自然得 0）。
+            let size = policy
+                .absolutize(Path::new(target))
+                .ok()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            WorkspaceInvokeResultPayload {
+                size,
+                ok: true,
+                ..Default::default()
+            }
+        }
+        Err(msg) => {
+            let code = if msg.contains("不一致") || msg.contains("安全闸门") {
+                "path_denied"
+            } else if msg.contains("未备份") || msg.contains("缺少") {
+                "bad_args"
+            } else {
+                "io"
+            };
+            err(code, msg)
+        }
     }
 }
 
@@ -612,6 +680,144 @@ mod tests {
             },
         );
         assert!(res.ok, "空 workspace_root 应回落到既有基准：{}", res.error);
+    }
+
+    // ============ restore_snapshot：跨端回滚入口（2026-12 阶段 B）============
+    //
+    // 端侧恢复必须走 `restore_checked_sync`（路径一致性 + Policy 写闸门 + skipped 拒绝）。
+    // 以下用例锁定「未装配快照能力」「缺 ID」「真实回滚 + 越权被拒」四条边界。
+
+    /// 造一个以 `root` 为唯一白名单根的 Policy，并返回同一根的 Router。
+    fn router_with_root(
+        root: &std::path::Path,
+        with_store: bool,
+    ) -> (std::sync::Arc<crate::router::Router>, std::sync::Arc<hd_core::SnapshotStore>) {
+        let policy = std::sync::Arc::new(hd_core::Policy::new(vec![root.to_path_buf()], Vec::new()));
+        let mut router = crate::router::Router::new(
+            std::sync::Arc::clone(&policy),
+            std::sync::Arc::new(hd_core::NullAuditSink),
+            std::sync::Arc::new(crate::idempot::IdempotStore::with_defaults()),
+        );
+        // 快照仓库刻意放在工作区白名单之外（同生产的装配约束）。
+        let store = std::sync::Arc::new(hd_core::SnapshotStore::new(
+            root.parent().unwrap_or(root).join("snapshots"),
+        ));
+        if with_store {
+            router.set_snapshots(std::sync::Arc::clone(&store));
+        }
+        (std::sync::Arc::new(router), store)
+    }
+
+    /// 未装配快照仓库 → 必须回 `unsupported`（明确的能力缺失，而非 io 猜谜）。
+    #[test]
+    fn restore_snapshot_without_store_returns_unsupported() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (router, _store) = router_with_root(tmp.path(), false);
+        let res = handle_workspace_invoke(
+            Some(&router),
+            &WorkspaceInvokePayload {
+                op: workspace_op::RESTORE_SNAPSHOT.into(),
+                path: "a.txt".into(),
+                snapshot_id: "whatever".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!res.ok, "未装配快照能力绝不能成功");
+        assert_eq!(res.code, "unsupported");
+        assert!(res.error.contains("未装配快照能力"), "实际: {}", res.error);
+    }
+
+    /// 缺 `snapshot_id` → `bad_args`，且不得碰磁盘。
+    #[test]
+    fn restore_snapshot_empty_id_returns_bad_args() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (router, _store) = router_with_root(tmp.path(), true);
+        let res = handle_workspace_invoke(
+            Some(&router),
+            &WorkspaceInvokePayload {
+                op: workspace_op::RESTORE_SNAPSHOT.into(),
+                path: "a.txt".into(),
+                snapshot_id: "  ".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!res.ok);
+        assert_eq!(res.code, "bad_args");
+        assert!(res.error.contains("缺少 snapshot_id"), "实际: {}", res.error);
+    }
+
+    /// 端到端：真实快照 → 写坏 → 经 `workspace.invoke` 恢复 → 磁盘回到旧值。
+    ///
+    /// 这条用例同时锁定「sync 通路能跑通」（若误用 block_on 会 panic 而非失败）。
+    #[test]
+    fn restore_snapshot_writes_old_bytes_back() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (router, store) = router_with_root(tmp.path(), true);
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+
+        let id = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt")
+            .block_on(store.commit_baseline("write_file", &f))
+            .expect("baseline");
+
+        // 模拟被写坏
+        std::fs::write(&f, b"broken").expect("simulate");
+
+        let res = handle_workspace_invoke(
+            Some(&router),
+            &WorkspaceInvokePayload {
+                op: workspace_op::RESTORE_SNAPSHOT.into(),
+                path: "a.txt".into(),
+                snapshot_id: id,
+                ..Default::default()
+            },
+        );
+        assert!(res.ok, "恢复应成功，实际 code={} err={}", res.code, res.error);
+        assert_eq!(res.size, 8, "应回传恢复后的真实字节数");
+        assert_eq!(
+            std::fs::read_to_string(&f).expect("read"),
+            "original",
+            "必须逐字节回到写入前"
+        );
+    }
+
+    /// 🔴 期望路径与 meta 不一致 → `path_denied`，且磁盘零改动。
+    ///
+    /// 这是防篡改的核心：服务端给的 path 与端侧快照记录的路径不符时，
+    /// 绝不能「照着 meta 里的路径写盘」。
+    #[test]
+    fn restore_snapshot_path_mismatch_returns_path_denied() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let (router, store) = router_with_root(tmp.path(), true);
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, b"original").expect("seed");
+        let id = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt")
+            .block_on(store.commit_baseline("write_file", &f))
+            .expect("baseline");
+        std::fs::write(&f, b"broken").expect("simulate");
+
+        let res = handle_workspace_invoke(
+            Some(&router),
+            &WorkspaceInvokePayload {
+                op: workspace_op::RESTORE_SNAPSHOT.into(),
+                path: "other.txt".into(),
+                snapshot_id: id,
+                ..Default::default()
+            },
+        );
+        assert!(!res.ok);
+        assert_eq!(res.code, "path_denied", "实际: {}", res.error);
+        assert_eq!(
+            std::fs::read_to_string(&f).expect("read"),
+            "broken",
+            "拒绝恢复时磁盘必须零改动"
+        );
     }
 
     // ============ 父目录缺失时首次写入（2026-12 死锁修复回归）============
