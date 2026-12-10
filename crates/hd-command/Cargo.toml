@@ -1,0 +1,69 @@
+[package]
+name = "hd-command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "端侧命令执行能力（run_command）：把子进程执行面下沉到用户机器，对齐服务端护栏"
+
+# 🔴 为什么单独一个 crate，而不是塞进 hd-core（与 hd-browser 同一套论证）
+#
+# hd-core 的依赖红线是「**无网络依赖**，安全逻辑要能在断网环境完整单测」。
+# 但更根本的理由是**边界划分**：hd-core 里所有 executor 都是纯文件操作，
+# 其安全性可以由 `Policy` 三闸**完全刻画**。
+#
+# 而命令执行的安全性**无法由 Policy 刻画** —— 命令可以 `cd ..` 出去、
+# 可以按绝对路径读任意文件、可以发起网络请求。把「执行用户任意程序」放进
+# 「安全闸门所在地基 crate」，会让「hd-core 的执行器都是可沙箱化的」
+# 这一隐含假设失效，后续任何人都可能误以为加个 Policy 校验就够了。
+#
+# 依赖方向保持单向：`hd-runner → hd-command → hd-core`，不成环。
+#
+# ## 依赖说明（零新增传递依赖）
+#
+# 本 crate **不引入任何新的传递依赖**：
+# - `tokio` 的 `process` feature 在 hd-core 里**早已启用**（一直开着没用），
+#   此处只是让本 crate 也声明需要它；
+# - `tracing` / `serde` / `serde_json` / `async-trait` 均为工作区既有依赖；
+# - `windows-sys` 同样已在依赖树内（多版本由 tauri/wry 传递引入）。
+#
+# 🔴 Windows 的进程树回收用 **Job Object**（`windows-sys`），不用 `taskkill /T`：
+# 后者靠遍历父子关系，而 `cmd /c start /b ...` 这类结构会让孙进程脱离父树，
+# 链路一断就漏杀 —— 这一点被集成测试 `tree_kill.rs` 实测抓出。
+# 详见 `src/proctree_windows.rs` 顶部注释。
+[dependencies]
+# 执行器抽象（Executor / ExecError / ProgressSink）与归属闸门都在 hd-core。
+hd-core = { path = "../hd-core" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# process：本 crate 的立身之本（派生子进程）。
+# io-util：从 stdout/stderr 逐行读取。
+# time：超时与输出节流。
+# sync：读取任务的并发协调。
+tokio = { version = "1", features = [
+    "process",
+    "io-util",
+    "time",
+    "sync",
+    "rt",
+    "macros",
+] }
+tracing = "0.1"
+
+# Windows 进程树回收：Job Object（内核级容器）。
+#
+# 🔴 为什么必须是 Job Object 而不是 `taskkill /T`：后者靠遍历父子关系，
+# 而 `cmd /c start /b ...` 这类结构会让孙进程**脱离**父进程树，链路一断就漏杀
+# —— 这一点被 `tests/tree_kill.rs` 实测抓出（marker 文件在被"杀干净"后继续增长）。
+#
+# 只在 Windows 上声明；只启用 kernel32 需要的三个 feature，不拉 UI/COM 等无关部分。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "io-util", "process"] }

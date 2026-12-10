@@ -1551,6 +1551,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hd-command"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hd-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "hd-core"
 version = "0.1.0"
 dependencies = [
@@ -1609,6 +1622,7 @@ dependencies = [
  "async-trait",
  "futures-util",
  "hd-browser",
+ "hd-command",
  "hd-core",
  "hd-protocol",
  "hd-testkit",

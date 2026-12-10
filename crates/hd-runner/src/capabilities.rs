@@ -88,6 +88,15 @@ const EXPOSED_TOOLS: &[&str] = &[
     "browser_type",
     "browser_scroll",
     "browser_screenshot",
+    // 命令面（2026-12）：run_command 的执行面下沉到端侧。
+    //
+    // 🔴 同样必须显式列出：漏一个 = 服务端 `toolview.go` 的已装清单里查不到它
+    // = 模型永远看不到 = 「代码全绿但功能不可用」。
+    //
+    // 注意与 browser 面的**差别**：本工具在服务端 manifest 里申报了
+    // `requires: ["process"]`，因此它**不**进 `deviceOnlyRequires` 的放行路径，
+    // 也就永远不会回落到服务端 —— 端侧装好后就该在端侧跑，这是正确的执行面归属。
+    "run_command",
 ];
 
 /// 🔴 内置工具名清单（**唯一真源派生**，供安装器拒绝「同名覆盖」使用）。

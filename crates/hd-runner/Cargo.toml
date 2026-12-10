@@ -17,6 +17,13 @@ hd-core = { path = "../hd-core" }
 # 浏览器工具天生要连 CDP WebSocket、天生要发内网 HTTP 请求，两者不能同处一 crate。
 # 依赖方向仍是单向的 `hd-runner → hd-browser → hd-core`，不成环。
 hd-browser = { path = "../hd-browser" }
+# 命令执行面（2026-12）：把 run_command 的执行面从服务端下沉到端侧。
+#
+# 为什么不塞进 hd-core：hd-core 的所有 executor 都是纯文件操作，安全性可由
+# `Policy` 三闸**完全刻画**；而命令执行打破这个隐含假设（可 cd 出去、可读任意
+# 绝对路径、可发网络请求）。混进去会让后人误以为"加个 Policy 校验就够了"。
+# 依赖方向仍是单向的 `hd-runner → hd-command → hd-core`，不成环。
+hd-command = { path = "../hd-command" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "process"] }

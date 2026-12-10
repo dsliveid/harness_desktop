@@ -712,6 +712,26 @@ pub fn build_tool_router_with_base(
         browser_config,
         std::sync::Arc::clone(&policy),
     ));
+
+    // 命令执行面（2026-12）：把 run_command 的执行面从服务端下沉到端侧。
+    //
+    // 业务动因：设备空间里 Agent 改完代码要跑构建/测试，命令必须跑在**用户机器**上
+    // —— 服务端的代码副本与用户机器可能不同步，跑在服务端等于验证错对象。
+    // 在此之前端侧"能读写文件但不能执行"，执行面语义是割裂的。
+    //
+    // 🔴 安全边界（勿美化）：批准 run_command = 授权以当前用户身份运行任意程序。
+    // 命令可以读 ~/.ssh/id_rsa、~/.aws/credentials，可以发任意网络请求。
+    // 本实现能做的只有对齐服务端护栏（不经 shell / 目录起点限制 / 12 键环境白名单 /
+    // 超时 / 杀整棵树 / 输出上限），以及由 UI 如实告知用户。
+    // 详见 crates/hd-command/src/lib.rs 顶部注释。
+    //
+    // ⚠️ 与 browser 面同样的坑：executor 只在这里注册一次；对外申报另需在
+    // `capabilities::EXPOSED_TOOLS` 显式加一行，二者由单测防漂移
+    // （漏加 = 服务端已装清单查不到 = 模型永远看不到这个工具）。
+    router.register(hd_command::CommandExecutor::new(std::sync::Arc::clone(
+        &policy,
+    )));
+
     router
 }
 
@@ -987,6 +1007,11 @@ mod tests {
             "browser_scroll",
             "browser_screenshot",
         ];
+        // 服务端 `internal/plugins/command/manifest.json` 的工具名（真源快照）。
+        //
+        // 🔴 命令面必须与 fs / browser 面**分开列**：三者属于不同插件，
+        // 混成一个数组会让「哪个插件新增/改名了工具」在断言失败时看不出来。
+        const SERVER_COMMAND_TOOLS: [&str; 1] = ["run_command"];
         // 服务端只读子集：端侧必须**全部**具备，否则用户在桌面端空间里调只读工具会失败
         const SERVER_READONLY_TOOLS: [&str; 5] =
             ["read_file", "list_dir", "glob", "grep", "file_outline"];
@@ -996,7 +1021,9 @@ mod tests {
 
         for name in names.iter() {
             assert!(
-                SERVER_FS_TOOLS.contains(name) || SERVER_BROWSER_TOOLS.contains(name),
+                SERVER_FS_TOOLS.contains(name)
+                    || SERVER_BROWSER_TOOLS.contains(name)
+                    || SERVER_COMMAND_TOOLS.contains(name),
                 "端侧注册了服务端不存在/不同名的工具：{name}（端侧集合 {names:?}）"
             );
         }
@@ -1012,6 +1039,14 @@ mod tests {
             assert!(
                 names.contains(&want),
                 "服务端浏览器工具 {want} 在端侧未注册（实际 {names:?}）"
+            );
+        }
+        // 命令面（2026-12）：run_command 必须注册。缺了它，设备空间里所有
+        // 构建/测试命令都会回「未实现该工具」，而设备空间恰恰是最需要它的场景。
+        for want in SERVER_COMMAND_TOOLS {
+            assert!(
+                names.contains(&want),
+                "服务端命令工具 {want} 在端侧未注册（实际 {names:?}）"
             );
         }
         // 历史错误名不得残留（改名必须是替换，不是并存别名）
