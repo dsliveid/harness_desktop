@@ -174,6 +174,10 @@ async fn run_command_rejects_dir_outside_roots() {
 }
 
 /// 非零退出码必须如实回报（模型据此自我纠正），而不是伪装成功。
+///
+/// 🔴 同时验证 `is_error` 标记：服务端靠它把工具状态从 success 降为 error。
+/// 缺了它会出现**静默假成功** —— 模型以为命令跑通了，不去修正
+/// （真实发生过：会话 5e0a0207 里 `exit 3` 的命令 status 落成了 ok）。
 #[tokio::test]
 async fn run_command_reports_nonzero_exit_code() {
     let tmp = tempfile::tempdir().expect("tmpdir");
@@ -192,7 +196,6 @@ async fn run_command_reports_nonzero_exit_code() {
         .dispatch(&payload("evt-exit-1", args, &root), &DEFAULT_SINK)
         .await;
 
-    // 命令"执行成功"（我们成功跑完了它），但退出码是 3。
     let body = res.result.expect("必须有结果体");
     assert_eq!(
         body.get("exit_code").and_then(|v| v.as_i64()),
@@ -204,6 +207,34 @@ async fn run_command_reports_nonzero_exit_code() {
     assert!(
         content.contains("exit=3"),
         "文本里应显式标出退出码，实际：{content:?}"
+    );
+    // 🔴 服务端据这个字段把工具状态降为 error（与本地 IsError 同语义）。
+    assert_eq!(
+        body.get("is_error").and_then(|v| v.as_bool()),
+        Some(true),
+        "非零退出码必须带 is_error=true，否则服务端会把它当成功（静默假成功）"
+    );
+}
+
+/// 成功退出时 `is_error` 必须为 `false`（不能一律标错，那会让模型误以为工具坏了）。
+#[tokio::test]
+async fn run_command_success_sets_is_error_false() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("mkdir");
+    let root = work.to_string_lossy().into_owned();
+
+    let router = hd_runner::build_tool_router(vec![work.clone()]);
+    let res = router
+        .dispatch(&payload("evt-ok-1", echo_cmd("OK"), &root), &DEFAULT_SINK)
+        .await;
+
+    let body = res.result.expect("必须有结果体");
+    assert_eq!(
+        body.get("is_error").and_then(|v| v.as_bool()),
+        Some(false),
+        "exit=0 必须是 is_error=false，实际 {:?}",
+        body.get("is_error")
     );
 }
 

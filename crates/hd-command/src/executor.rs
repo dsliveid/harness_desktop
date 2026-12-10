@@ -276,6 +276,25 @@ async fn run_and_collect(
         "exit_code": exit_code,
         "timed_out": timed_out,
         "truncated": truncated,
+        // 🔴 `is_error`：与服务端本地实现的 `toolapi.Result.IsError` **同语义**。
+        //
+        // 为什么必须有它（2026-12 真实缺陷，据会话 5e0a0207 实测发现）：
+        // 端侧 `Router::dispatch` 只要 executor 返回 `Ok` 就判 `status=success`，
+        // 于是 `exit=3` 的命令在服务端看到的是「工具成功」。而服务端本地执行
+        // 同一命令时 `IsError=true` → `failure(ToolError)`，模型明确知道命令失败。
+        //
+        // 后果：模型会以为命令跑成功了，不去修正 —— 这比直接报错危险得多
+        // （用户以为测试通过，实际编译都失败了）。
+        //
+        // 判定口径对齐服务端 `plugins/command/command.go`：
+        //   - 超时 → 算错误（`timed_out` 已表达，这里也置 true）；
+        //   - 非零退出码且非超时 → 算错误；
+        //   - 其它（exit=0）→ 成功。注意**取消不算错误**（服务端同一注释：
+        //     取消是用户意图，标成错误会触发模型"工具坏了"的误判）。
+        // 超时时 exit_code 恒为 -1，故 `exit_code != 0` 已覆盖超时；
+        // 写上 `timed_out ||` 只为让"超时必算错误"这条意图在代码里显式可见，
+        // 不依赖「exit_code 在超时分支被赋 -1」这个实现细节。
+        "is_error": timed_out || exit_code != 0,
     });
     Ok(ExecOutput::untrusted(payload))
 }
