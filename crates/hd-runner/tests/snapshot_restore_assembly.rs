@@ -174,5 +174,56 @@ async fn built_router_restores_device_snapshot_and_rejects_mismatched_path() {
         "未装配必须回 unsupported（服务端据此快速失败，而不是反复重试）"
     );
 
+    // ── ⑥ 占用查询（D-UI）：必须回报真实条数与字节数 ──
+    //
+    // 🔴 断言 count 与真实快照目录一致，而不是「大于 0 就行」：
+    // 后者在把"1 条"错报成"100 条"时也能过。
+    let usage_req = WorkspaceInvokePayload {
+        op: workspace_op::SNAPSHOT_USAGE.to_string(),
+        workspace_root: work_root.clone(),
+        ..Default::default()
+    };
+    let usage = handle_workspace_invoke(Some(&router), &usage_req);
+    assert!(
+        usage.ok,
+        "装配齐全时占用查询必须成功（code={:?}）",
+        usage.code
+    );
+    assert!(
+        usage.size > 0,
+        "写入过一次覆盖后必有一条 before 快照，字节数应大于 0（实际 {}）",
+        usage.size
+    );
+    assert_eq!(
+        usage.snapshot_count, 1,
+        "此前只产生过一条 before 快照（恢复不产生新快照），实际 {}",
+        usage.snapshot_count
+    );
+
+    // ── ⑦ 占用查询在未装配时同样 fail-closed，绝不返回 0 ──
+    //
+    // 返回 0 会让 UI 显示「占用 0 字节」——用户以为一切正常，
+    // 实际磁盘正在被静默占满。这是本接口唯一不可接受的失败方向。
+    let bare_usage = handle_workspace_invoke(Some(&bare), &usage_req);
+    assert!(!bare_usage.ok, "未装配时占用查询不得返回成功");
+    assert_eq!(
+        bare_usage.code, "unsupported",
+        "未装配必须回 unsupported，而不是谎报 0 字节"
+    );
+    assert_eq!(
+        bare_usage.size, 0,
+        "失败时不得带任何数字（避免被误读为真实占用）"
+    );
+
+    // ── ⑧ 占用查询必须是纯只读：查完快照条数不变 ──
+    for _ in 0..3 {
+        let again = handle_workspace_invoke(Some(&router), &usage_req);
+        assert!(again.ok);
+        assert_eq!(
+            again.snapshot_count, usage.snapshot_count,
+            "反复查询不得改变快照条数（查询接口绝不能顺手淘汰）"
+        );
+    }
+
     std::env::remove_var(hd_runner::installer::CAP_DIR_ENV);
 }

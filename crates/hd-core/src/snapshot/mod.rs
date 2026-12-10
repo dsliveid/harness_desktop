@@ -515,6 +515,75 @@ impl SnapshotStore {
         (total, ids.len())
     }
 
+    /// [`Self::usage`] 的**同步版**（2026-12 D-UI）。
+    ///
+    /// ## 为什么必须有同步版
+    ///
+    /// 占用查询的入口在 `workspace_invoke`，那里跑在 `spawn_blocking` 语义池里。
+    /// 在那里 `Handle::current().block_on(..)` 会 panic（"Cannot start a runtime
+    /// from within a runtime"），故不能直接用 async 的 [`Self::usage`]。
+    /// 与 `restore_checked` / `restore_checked_sync` 是同一处约束、同一种解法。
+    ///
+    /// ## 口径必须与 async 版**逐字一致**
+    ///
+    /// 三条判定（根不存在 ⇒ `(0,0)` / 只计普通文件 / 目录不可读计 0 但**仍计条数**）
+    /// 由 `usage_matches_sync_variant` 钉死：它拿同一个仓库分别跑两条通路并比对。
+    /// 只靠"照抄一遍"无法防漂移——这与 `restore_preflight` 抽出共用实现是同一动机，
+    /// 但本处 IO 方式无法共用（tokio::fs vs std::fs），故用**等价性测试**替代。
+    ///
+    /// ## 只读
+    ///
+    /// 全程只有 `read_dir` / `metadata`，不创建目录、不淘汰、不改任何文件。
+    pub fn usage_sync(&self) -> (u64, usize) {
+        let ids = match Self::list_ids_sync(&self.root) {
+            Ok(v) => v,
+            Err(_) => return (0, 0),
+        };
+        let mut total = 0u64;
+        for id in &ids {
+            total += Self::entry_bytes_sync(&self.root, id);
+        }
+        (total, ids.len())
+    }
+
+    /// 列出全部快照 ID（同步版，口径同 [`Self::list_ids`]）。
+    fn list_ids_sync(root: &Path) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        let rd = match std::fs::read_dir(root) {
+            Ok(rd) => rd,
+            // 目录还没建 = 没有任何快照，不是错误。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(format!("读取快照目录失败: {e}")),
+        };
+        for entry in rd.flatten() {
+            // `file_type` 失败按"不是目录"处理：宁可多列一条（其字节数随后计 0），
+            // 也不要因为一个坏项让整份占用统计变成 0（那会让 UI 谎报"没有占用"）。
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                out.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// 单条快照占用的字节数（同步版，口径同 [`Self::entry_bytes`]）。
+    ///
+    /// 只统计**普通文件**（`content.bin` + `meta.json`）；子目录不计，读不到计 0。
+    fn entry_bytes_sync(root: &Path, id: &str) -> u64 {
+        let dir = root.join(id);
+        let mut total = 0u64;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        total += meta.len();
+                    }
+                }
+            }
+        }
+        total
+    }
+
     /// 列出全部快照 ID（升序）。
     pub async fn list_ids(root: &Path) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
@@ -1086,6 +1155,77 @@ mod tests {
         let (bytes, count) = store.usage().await;
         assert_eq!(count, 1, "应有 1 条快照");
         assert!(bytes >= 1000, "占用应至少含 1000 字节内容，实际 {bytes}");
+    }
+
+    /// 🔴 同步版与异步版的口径必须**逐项一致**（2026-12 D-UI）。
+    ///
+    /// 两条通路无法共用实现（`tokio::fs` vs `std::fs`），只能靠这条等价性测试防漂移。
+    /// 一旦有人只改一侧（例如给某一侧加"跳过坏目录"，或统计粒度不同），
+    /// UI 会在不同调用路径上给出两个不一样的数字 —— 而这种不一致**没人会报错**。
+    ///
+    /// 覆盖四种边界：
+    /// - 根目录不存在（必须在两条通路都返回 `(0, 0)` 而不是报错）；
+    /// - 空仓库；
+    /// - 正常多条快照；
+    /// - 混入一个**非目录垃圾项**（不计入条数）。
+    #[tokio::test]
+    async fn usage_sync_matches_async_variant() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("snapshots");
+        let store = SnapshotStore::new(root.clone());
+
+        // ① 根目录还不存在
+        assert_eq!(store.usage_sync(), (0, 0), "根不存在时 sync 应为 (0, 0)");
+        assert_eq!(store.usage_sync(), store.usage().await, "根不存在时两版必须一致");
+
+        // ② 空仓库（commit 前先建目录的场景）
+        std::fs::create_dir_all(&root).expect("mkdir");
+        assert_eq!(store.usage_sync(), (0, 0), "空仓库 sync 应为 (0, 0)");
+        assert_eq!(store.usage_sync(), store.usage().await);
+
+        // ③ 正常多条
+        for (name, size) in [("a.txt", 1000usize), ("b.txt", 2000)] {
+            let f = tmp.path().join(name);
+            std::fs::write(&f, vec![b'z'; size]).expect("seed");
+            store.commit_baseline("write_file", &f).await.expect("baseline");
+        }
+        let sync = store.usage_sync();
+        let async_ = store.usage().await;
+        assert_eq!(sync, async_, "两版统计必须逐字一致（sync={sync:?} async={async_:?}）");
+        assert_eq!(sync.1, 2, "应有 2 条快照");
+
+        // ④ 混入非目录垃圾项：不得计入条数，也不得让统计崩掉
+        std::fs::write(root.join("stray.txt"), b"junk").expect("stray");
+        let sync = store.usage_sync();
+        let async_ = store.usage().await;
+        assert_eq!(sync, async_, "有垃圾项时两版仍需一致（sync={sync:?} async={async_:?}）");
+        assert_eq!(sync.1, 2, "非目录项不得计入条数");
+    }
+
+    /// 🔴 占用查询必须**只读**：绝不能顺手做淘汰、建目录或改文件。
+    ///
+    /// 这是"一个查询接口把用户可回滚的内容删掉"的最坏方向，必须有一条用例守着。
+    #[tokio::test]
+    async fn usage_sync_has_no_side_effects() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let root = tmp.path().join("snapshots");
+        let store = SnapshotStore::new(root.clone());
+
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, vec![b'q'; 500]).expect("seed");
+        store.commit_baseline("write_file", &f).await.expect("baseline");
+
+        let before = store.usage_sync();
+        let ids_before = SnapshotStore::list_ids(&root).await.expect("list");
+        // 连查三次：任何"查着查着就淘汰"的实现都会在多次调用后缩水
+        for _ in 0..3 {
+            let _ = store.usage_sync();
+        }
+        let after = store.usage_sync();
+        let ids_after = SnapshotStore::list_ids(&root).await.expect("list");
+
+        assert_eq!(before, after, "反复查询不得改变占用统计");
+        assert_eq!(ids_before, ids_after, "查询不得删除任何快照");
     }
 
     /// 默认配置就是 D3 决策值（防止有人误改常量）。

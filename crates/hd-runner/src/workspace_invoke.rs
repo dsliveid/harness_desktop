@@ -99,6 +99,7 @@ pub fn handle_workspace_invoke(
         workspace_op::WRITE_FILE => handle_write(policy.as_ref(), req),
         workspace_op::LIST => handle_list(policy.as_ref(), req),
         workspace_op::RESTORE_SNAPSHOT => handle_restore_snapshot(router, policy.as_ref(), req),
+        workspace_op::SNAPSHOT_USAGE => handle_snapshot_usage(router),
         other => {
             warn!(op = %other, "收到未知的 workspace.invoke 操作");
             err("bad_args", format!("未知的工作区能力操作：{other}"))
@@ -267,6 +268,38 @@ fn handle_restore_snapshot(
             };
             err(code, msg)
         }
+    }
+}
+
+/// 查询端侧快照仓库占用（2026-12 D-UI：让用户看到"快照占了多少磁盘"）。
+///
+/// ## 为什么必须在同步上下文里调 `usage_sync`
+///
+/// 本函数与 [`handle_restore_snapshot`] 同处 `spawn_blocking` 语义池，
+/// `block_on` 会 panic。`SnapshotStore::usage()` 是 async 版，
+/// 故只能走 [`hd_core::SnapshotStore::usage_sync`]（口径由 hd-core 的
+/// `usage_sync_matches_async_variant` 钉死与 async 版一致）。
+///
+/// ## 🔴 fail-closed
+///
+/// 未装配快照仓库时回 `unsupported`，**绝不返回 0**：
+/// 那会让 UI 显示"占用 0 字节"——用户以为一切正常，实际磁盘正在被静默占满。
+/// 「不知道」必须明确表达为「不知道」。
+///
+/// ## 🔴 不返回快照根路径
+///
+/// 路径对 UI 无用，回传等于把用户机器的目录结构送到服务端日志里。
+fn handle_snapshot_usage(router: &Arc<Router>) -> WorkspaceInvokeResultPayload {
+    let Some(store) = router.snapshots() else {
+        return err("unsupported", "该设备未装配快照能力");
+    };
+    let (bytes, count) = store.usage_sync();
+    WorkspaceInvokeResultPayload {
+        // 复用既有 `size` 字段装字节数（语义一致：都是「多少字节」）。
+        size: i64::try_from(bytes).unwrap_or(i64::MAX),
+        snapshot_count: i64::try_from(count).unwrap_or(i64::MAX),
+        ok: true,
+        ..Default::default()
     }
 }
 

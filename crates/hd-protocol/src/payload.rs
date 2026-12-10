@@ -325,6 +325,15 @@ pub mod workspace_op {
     /// 🔴 端侧**必须**走 `SnapshotStore::restore_checked`（路径一致性 + Policy 写闸门
     /// + skipped 拒绝三闸），绝不能直接信任 meta.json 里的路径 —— 那是越权写盘入口。
     pub const RESTORE_SNAPSHOT: &str = "restore_snapshot";
+    /// 查询端侧快照仓库的占用（2026-12 D-UI）。
+    ///
+    /// 语义：只读统计，返回 `size`（总字节数）与 `snapshot_count`（条数）。
+    /// 🔴 端侧必须走 `SnapshotStore::usage_sync`（**只读**：不建目录、不淘汰、不改文件）。
+    /// 一个"查询接口把用户可回滚的内容删掉"是本模块最坏的方向。
+    ///
+    /// 🔴 不返回快照根路径：路径对 UI 无用，回传等于把用户机器的目录结构
+    /// 送到服务端日志里。
+    pub const SNAPSHOT_USAGE: &str = "snapshot_usage";
 }
 
 /// 能力原语调用请求（服→端）。
@@ -392,6 +401,13 @@ pub struct WorkspaceInvokeResultPayload {
     /// 可选字段（`skip_serializing_if`）：未落快照时该键不出现，旧服务端忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<WorkspaceSnapshotMeta>,
+    /// 端侧快照仓库的**快照条数**（仅 `snapshot_usage` 成功时给出，2026-12 D-UI）。
+    ///
+    /// 为什么不复用 `size` 一个字段装两个值：`size` 在全链路已有明确语义
+    /// （读写字节数），塞条数进去会让服务端无法区分。条数单独一个字段，
+    /// 与 `size`（总字节数）共同回答「占了多大、多少条」。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub snapshot_count: i64,
     /// 是否成功。false 时必须带 `code` 与 `error`。
     pub ok: bool,
     /// 端侧错误码（path_denied / path_not_found / bad_args / io / timeout）。
