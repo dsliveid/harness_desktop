@@ -678,6 +678,12 @@ pub fn build_tool_router_with_base(
         std::sync::Arc::clone(&policy),
         Some(std::sync::Arc::clone(&snapshots)),
     ));
+    // 端侧快照恢复通路（2026-12 阶段 B）：`workspace.invoke` 的 `restore_snapshot`
+    // 需要同一个仓库实例读回内容。🔴 必须与上面三个 executor 共用同一 `Arc`：
+    // 若这里另建一个 `SnapshotStore`（哪怕 root 相同）也会让「写到哪、从哪读」分叉，
+    // 表现为恢复永远 `读取快照内容失败`。
+    router.set_snapshots(snapshots);
+
     // 浏览器面（2026-12）：把 browser_* 6 个工具的执行面从服务端下沉到端侧。
     //
     // 业务动因：服务端跑浏览器工具时网络请求从**服务器网卡**发出，用户在局域网里
