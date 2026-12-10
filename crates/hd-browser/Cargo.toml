@@ -1,0 +1,56 @@
+[package]
+name = "hd-browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "端侧无头浏览器能力（Chromium CDP 最小集）：把 browser_* 6 个工具的执行面下沉到用户机器"
+
+# 🔴 依赖红线（本 crate 的取舍，勿随手加）：
+# - `reqwest` / `tokio-tungstenite` 均**已在工作区依赖树内**（hd-host / hd-runner 已在用），
+#   此处只是让本 crate 也声明它们，**没有引入任何新的第三方 HTTP / WS 库**；
+# - base64 不引第三方箱子：CDP 的 Page.captureScreenshot 回的是标准 base64，
+#   解码器只有 30 行且已单测钉死（见 src/base64.rs 顶部「为什么不引 base64 crate」）。
+[dependencies]
+# 执行器抽象（Executor / ExecError / Policy 写闸门）都在 hd-core，本 crate 只是它的一个实现方。
+hd-core = { path = "../hd-core" }
+# 一次性浏览器 profile 目录：`--remote-debugging-port=0` 必须配独立 user-data-dir
+# 才能让新进程真的启动（详见 cdp.rs 模块注释），否则会在用户已开 Chrome 的机器上
+# 静默把命令转给既存实例、stderr 永远等不到 ws 端点。已在工作区依赖树内，零新增传递依赖。
+tempfile = "3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# net：连 CDP 的 WebSocket（本 crate 与 hd-core 不同，**天生需要网络栈**——
+# 它执行的就是「用户在局域网上打开一个内网页面」，这正是本次下沉的目的）。
+tokio = { version = "1", features = [
+    "fs",
+    "process",
+    "time",
+    "sync",
+    "io-util",
+    "net",
+    "rt",
+    "macros",
+] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+futures-util = "0.3"
+tracing = "0.1"
+# 只用 blocking + rustls-tls：`/json/new` 是发往 127.0.0.1 的极短 HTTP 请求，
+# 不值得为它拉一个 async HTTP 客户端形态；blocking 客户端自带独立 runtime，
+# 调用点用 `spawn_blocking` 包一层，不污染 Runner 的执行器。
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "rustls-tls",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "macros",
+    "fs",
+    "net",
+    "io-util",
+    "time",
+] }
+tempfile = "3"

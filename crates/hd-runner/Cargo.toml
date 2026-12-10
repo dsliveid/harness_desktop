@@ -10,6 +10,13 @@ hd-protocol = { path = "../hd-protocol" }
 # 执行面地基：Guarded/Executor/ExecCtx。路由层只依赖它，不反向被依赖，
 # 因此引入不改变「hd-core 无网络依赖」的既有约束（这是构建方向而非 feature）。
 hd-core = { path = "../hd-core" }
+# 浏览器执行面（2026-12）：把 browser_* 6 个工具下沉到端侧执行。
+#
+# 为什么单独一个 crate 而不是塞进 hd-core：hd-core 的红线是「**无网络依赖**」
+# （依赖树里没有任何 TLS/HTTP 栈，安全逻辑要能在断网环境完整单测）。
+# 浏览器工具天生要连 CDP WebSocket、天生要发内网 HTTP 请求，两者不能同处一 crate。
+# 依赖方向仍是单向的 `hd-runner → hd-browser → hd-core`，不成环。
+hd-browser = { path = "../hd-browser" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "process"] }

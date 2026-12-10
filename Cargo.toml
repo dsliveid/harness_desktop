@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/hd-browser",
     "crates/hd-core",
     "crates/hd-host",
     "crates/hd-protocol",

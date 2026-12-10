@@ -619,9 +619,8 @@ pub fn build_tool_router_with_base(
     roots: Vec<std::path::PathBuf>,
     base: Option<std::path::PathBuf>,
 ) -> Router {
-    let policy = std::sync::Arc::new(
-        hd_core::Policy::new(roots, Vec::new()).with_workspace_base(base),
-    );
+    let policy =
+        std::sync::Arc::new(hd_core::Policy::new(roots, Vec::new()).with_workspace_base(base));
     let mut router = Router::new(
         std::sync::Arc::clone(&policy),
         std::sync::Arc::new(hd_core::NullAuditSink),
@@ -677,7 +676,35 @@ pub fn build_tool_router_with_base(
     ));
     router.register(hd_core::EditFileExecutor::new(
         std::sync::Arc::clone(&policy),
-        Some(snapshots),
+        Some(std::sync::Arc::clone(&snapshots)),
+    ));
+    // 浏览器面（2026-12）：把 browser_* 6 个工具的执行面从服务端下沉到端侧。
+    //
+    // 业务动因：服务端跑浏览器工具时网络请求从**服务器网卡**发出，用户在局域网里
+    // 访问 `http://127.0.0.1:5611` 或内网 OA 时服务端跨网段根本连不上，必然超时。
+    // 下沉后网络出口与截图落盘都在用户机器上。
+    //
+    // ⚠️ 六个 executor 只在这里注册一次（`build_tool_router` / `hd-cli --once`
+    // 与本函数共用同一注册入口，禁止另起注册表）；对外申报另需在
+    // `capabilities::EXPOSED_TOOLS` 显式加一行，二者由单测防漂移。
+    //
+    // ⚠️ `BrowserScreenshotExecutor` 额外需要 `Arc<Policy>`：截图落盘（`path` 参数）
+    // 必须过与 `write_file` 同一份写入闸门。其余 5 个工具不碰磁盘，只持有配置。
+    let browser_config = hd_browser::BrowserConfig::from_env();
+    router.register(hd_browser::BrowserProbeExecutor::new(
+        browser_config.clone(),
+    ));
+    router.register(hd_browser::BrowserTextExecutor::new(browser_config.clone()));
+    router.register(hd_browser::BrowserClickExecutor::new(
+        browser_config.clone(),
+    ));
+    router.register(hd_browser::BrowserTypeExecutor::new(browser_config.clone()));
+    router.register(hd_browser::BrowserScrollExecutor::new(
+        browser_config.clone(),
+    ));
+    router.register(hd_browser::BrowserScreenshotExecutor::new(
+        browser_config,
+        std::sync::Arc::clone(&policy),
     ));
     router
 }
@@ -942,6 +969,18 @@ mod tests {
             "grep",
             "file_outline",
         ];
+        // 服务端 `internal/plugins/browser/manifest.json` 的全部工具名（真源快照）。
+        //
+        // 🔴 必须与 fs 面**分开列**：两者属于不同插件，混成一个数组会让「哪个插件
+        // 新增/改名了工具」在断言失败时看不出来（本仓的防漂移哨兵要能指向真源文件）。
+        const SERVER_BROWSER_TOOLS: [&str; 6] = [
+            "browser_probe",
+            "browser_text",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+            "browser_screenshot",
+        ];
         // 服务端只读子集：端侧必须**全部**具备，否则用户在桌面端空间里调只读工具会失败
         const SERVER_READONLY_TOOLS: [&str; 5] =
             ["read_file", "list_dir", "glob", "grep", "file_outline"];
@@ -951,7 +990,7 @@ mod tests {
 
         for name in names.iter() {
             assert!(
-                SERVER_FS_TOOLS.contains(name),
+                SERVER_FS_TOOLS.contains(name) || SERVER_BROWSER_TOOLS.contains(name),
                 "端侧注册了服务端不存在/不同名的工具：{name}（端侧集合 {names:?}）"
             );
         }
@@ -959,6 +998,14 @@ mod tests {
             assert!(
                 names.contains(&want),
                 "服务端只读工具 {want} 在端侧未注册（实际 {names:?}）"
+            );
+        }
+        // 浏览器面（2026-12）：六个工具必须全部注册，否则服务端在设备空间派发时
+        // 端侧回「未实现该工具」，而下沉的意义正是让它们在用户机器上跑。
+        for want in SERVER_BROWSER_TOOLS {
+            assert!(
+                names.contains(&want),
+                "服务端浏览器工具 {want} 在端侧未注册（实际 {names:?}）"
             );
         }
         // 历史错误名不得残留（改名必须是替换，不是并存别名）

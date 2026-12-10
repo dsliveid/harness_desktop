@@ -72,6 +72,22 @@ const EXPOSED_TOOLS: &[&str] = &[
     // 删除面（2026-12 新增）：与写入共用 `workspace.write`。
     // 漏加同样会导致「代码全绿但模型看不到工具」，故必须显式列出。
     "delete_file",
+    // 浏览器面（2026-12）：把 browser_* 的执行面下沉到端侧（服务端跨网段访问不到
+    // 用户的 127.0.0.1 / 内网 OA，浏览器的网络出口必须在用户机器上）。
+    //
+    // 🔴 六个工具**全部**必须显式列出：漏一个 = 服务端 `toolview.go` 的已装清单里
+    // 查不到它 = 模型永远看不到 = 「代码全绿但功能不可用」（本仓已踩过两次的坑）。
+    //
+    // 注意：它们**不申报协议能力**（`hd_protocol::capability::capability_for_tool`
+    // 对它们返回 `None`）—— 服务端能力词汇表里没有 `workspace.browser` 之类常量，
+    // 禁止自造；它们仍会经 `installed_tools_of` 以 `plugin:tool:browser_text` 形态
+    // 进入已装清单，服务端据此派发。
+    "browser_probe",
+    "browser_text",
+    "browser_click",
+    "browser_type",
+    "browser_scroll",
+    "browser_screenshot",
 ];
 
 /// 🔴 内置工具名清单（**唯一真源派生**，供安装器拒绝「同名覆盖」使用）。
@@ -583,5 +599,41 @@ mod tests {
         router.register(NamedTool("process"));
         let (_, after) = snapshot(&router);
         assert_ne!(before, after, "新增已装工具必须改变摘要");
+    }
+
+    /// 🔴 浏览器面（2026-12）：6 个 `browser_*` 必须出现在**已装清单**里，
+    /// 且**不得**申报任何协议能力（服务端词汇表没有 `workspace.browser` 之类常量）。
+    ///
+    /// 这条测试同时守住两个方向：
+    /// - 漏进 `EXPOSED_TOOLS` → 服务端已装清单查不到 → 模型永远看不到工具（代码全绿但功能不可用）；
+    /// - 手滑给它们加了一条 `capability_for_tool` 映射 → 自造能力名，服务端无法识别。
+    #[test]
+    fn browser_tools_are_installed_but_claim_no_protocol_capability() {
+        let mut router = empty_router();
+        for name in hd_browser::BROWSER_TOOL_NAMES {
+            router.register(NamedTool(name));
+        }
+        let caps = reportable_capabilities(&router);
+
+        for name in hd_browser::BROWSER_TOOL_NAMES {
+            assert!(
+                caps.iter()
+                    .any(|c| c.name == format!("{PLUGIN_TOOL_PREFIX}{name}")),
+                "{name} 必须以 plugin:tool:{name} 上报（否则服务端看不见、永不派发）"
+            );
+            assert!(
+                hd_protocol::capability::capability_for_tool(name).is_none(),
+                "{name} 不得申报协议能力（禁止自造 workspace.browser 之类）"
+            );
+            assert!(
+                !caps.iter().any(|c| c.name == name),
+                "协议能力名不得等于工具名"
+            );
+        }
+        // 协议能力侧必须仍然为空（这六个工具一个都不申报协议能力）
+        assert!(
+            capabilities_of(&router).is_empty(),
+            "browser 工具不得出现在协议能力清单里"
+        );
     }
 }
