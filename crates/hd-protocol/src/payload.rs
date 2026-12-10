@@ -369,6 +369,16 @@ pub struct WorkspaceInvokeResultPayload {
     /// 读写字节数（便于服务端做上限与审计校验）。
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub size: i64,
+    /// 本次写入在**端侧**落下的快照元数据（2026-12 阶段 A）。
+    ///
+    /// 此前端侧落了快照却**把 snapshot_id 丢掉了**，服务端永远不知道端侧有快照，
+    /// 于是 UI 看不到、RollbackService 也无行可依（实测会话 d9763577：14 次成功
+    /// 端侧写操作，主库该会话快照记录 = 0）。
+    ///
+    /// 🚨 只传元数据不传内容：内容留在本机 CAS，回传全量会让 WS 帧暴涨。
+    /// 可选字段（`skip_serializing_if`）：未落快照时该键不出现，旧服务端忽略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<WorkspaceSnapshotMeta>,
     /// 是否成功。false 时必须带 `code` 与 `error`。
     pub ok: bool,
     /// 端侧错误码（path_denied / path_not_found / bad_args / io / timeout）。
@@ -377,6 +387,27 @@ pub struct WorkspaceInvokeResultPayload {
     /// 可读错误文案。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+}
+
+/// 端侧快照的**元数据**（不含内容），与服务端 `WorkspaceSnapshotMeta` 逐字对齐。
+///
+/// 字段顺序与语义必须与 `harness_go/internal/device/protocol.go` 的同名结构一致。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshotMeta {
+    /// 端侧快照 ID（`SnapshotStore` 的目录名）。
+    pub id: String,
+    /// 产生快照的**相对路径**（相对会话工作区根）。
+    ///
+    /// 传相对路径而非本机绝对路径：服务端 CAS 与 UI 都以工作区相对路径为键，
+    /// 绝对路径会让同一文件在不同机器上产生不同键，无法比对与展示。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    /// 快照时序语义：before / after。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// 原文件字节数（新建文件时为 0）。
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub size: i64,
 }
 
 /// `skip_serializing_if` 需要的「为零」判定（Go 侧 `omitempty` 语义）。

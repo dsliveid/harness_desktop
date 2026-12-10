@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use crate::executor::fs_util::{
     self, build_file_diff, normalize_write_content, unified_diff, WRITE_MAX_BYTES,
 };
-use crate::executor::fs_write::prepare_write;
+use crate::executor::fs_write::{prepare_write, SnapshotRef};
 use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
 use crate::security::guard::Policy;
 use crate::snapshot::SnapshotStore;
@@ -50,8 +50,14 @@ pub struct EditFileResult {
     pub bytes_written: usize,
     /// 文件级 diff。
     pub diff: fs_util::FileDiff,
-    /// 写入前快照 ID（本工具目标必定已存在，故恒为 `Some`，除非装配时未注入仓库）。
-    pub snapshot: Option<String>,
+    /// 写入前快照（本工具目标必定已存在，故恒为 `Some`，除非装配时未注入仓库）。
+    ///
+    /// ## 为什么是对象而不是纯 ID（2026-12 阶段 A 修正）
+    ///
+    /// 与 [`WriteFileResult`](super::fs_write::WriteFileResult) 同一口径：服务端要把它
+    /// 落成一行快照记录并在 UI 上展示，至少还需要**路径**与**大小**。只回传裸 ID
+    /// 会让服务端再猜一次「这串 ID 改的是哪个文件」。
+    pub snapshot: Option<SnapshotRef>,
 }
 
 /// `edit_file` 的 Executor 实现。
@@ -139,8 +145,9 @@ impl Executor for EditFileExecutor {
         let shown = fs_util::shown(&real);
 
         // 读原文 + 建快照基线（共用 helper，避免两处口径漂移）。
-        let (text, snapshot_id) =
-            prepare_write(self.snapshots.as_deref(), "edit_file", &real).await?;
+        // `raw_path` 一并传入：快照里要落的是**相对路径**（服务端/UI 的键）。
+        let (text, snapshot_ref) =
+            prepare_write(self.snapshots.as_deref(), "edit_file", &real, &raw_path).await?;
 
         let normalized_old = normalize_write_content(&old_string);
         let normalized_new = normalize_write_content(&new_string);
@@ -181,8 +188,9 @@ impl Executor for EditFileExecutor {
         }
 
         if let Err(e) = fs_util::atomic_write(&real, &new_text).await {
-            if let (Some(store), Some(id)) = (&self.snapshots, &snapshot_id) {
-                let _ = store.restore(id).await;
+            // 写入失败 → 用快照恢复基线，保证「失败即原样」。
+            if let (Some(store), Some(snap)) = (&self.snapshots, &snapshot_ref) {
+                let _ = store.restore(&snap.id).await;
             }
             return Err(e);
         }
@@ -203,7 +211,7 @@ impl Executor for EditFileExecutor {
                 replacements,
                 bytes_written: new_text.len(),
                 diff: d,
-                snapshot: snapshot_id,
+                snapshot: snapshot_ref,
             })
             .map_err(|e| ExecError::Io(e.to_string()))?,
         ))
@@ -253,6 +261,38 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&f).expect("read"),
             "alpha\nBETA\ngamma\n"
+        );
+    }
+
+    /// 阶段 A 回归哨兵：结果里的 `snapshot` 必须是**对象**（不是裸 ID 字符串），
+    /// 且带相对路径与 `kind=before` —— 服务端据此落快照行并在 UI 展示。
+    #[tokio::test]
+    async fn snapshot_is_object_with_path_and_before_kind() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let seed = "alpha\nbeta\n";
+        std::fs::write(tmp.path().join("a.txt"), seed).expect("seed");
+
+        let exec = EditFileExecutor::new(
+            Arc::new(Policy::new(vec![tmp.path().to_path_buf()], Vec::new())),
+            Some(Arc::new(SnapshotStore::new(tmp.path().join("snapshots")))),
+        );
+        let out = exec
+            .execute(
+                &ctx(),
+                &json!({"path": "a.txt", "old_string": "beta", "new_string": "BETA"}),
+                &NoopSink,
+            )
+            .await
+            .expect("应成功");
+
+        let snap = &out.result["snapshot"];
+        assert!(snap.is_object(), "snapshot 必须是对象，实际 {snap}");
+        assert_eq!(snap["path"], "a.txt", "必须回传相对路径");
+        assert_eq!(snap["kind"], "before");
+        assert_eq!(snap["size"].as_i64(), Some(seed.len() as i64));
+        assert!(
+            !snap["id"].as_str().unwrap_or_default().is_empty(),
+            "快照 ID 不能为空，实际 {snap}"
         );
     }
 

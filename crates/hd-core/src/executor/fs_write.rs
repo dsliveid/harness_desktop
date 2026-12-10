@@ -51,8 +51,35 @@ pub struct WriteFileResult {
     pub bytes_written: usize,
     /// 文件级 diff（字段名与服务端 `pluginkit.FileDiff` 严格一致）。
     pub diff: fs_util::FileDiff,
-    /// 写入前快照 ID（新建文件时为 `None`，因为无内容可回滚）。
-    pub snapshot: Option<String>,
+    /// 写入前快照（新建文件时为 `None`，因为无内容可回滚）。
+    ///
+    /// ## 为什么是对象而不是纯 ID（2026-12 阶段 A 修正）
+    ///
+    /// 原先这里是 `Option<String>`（只有快照 ID）。服务端要把它落成一行快照记录
+    /// 并在 UI 上展示，至少还需要**路径**（否则用户看到一串随机 ID 无从判断
+    /// 改的是哪个文件）与**大小**（显示占用）。只给 ID 等于让服务端再猜一次。
+    ///
+    /// 故改为对象，字段与服务端 `device.WorkspaceSnapshotMeta` 逐字对齐。
+    pub snapshot: Option<SnapshotRef>,
+}
+
+/// 端侧快照引用（随工具结果回传服务端，阶段 A）。
+///
+/// 🚨 只含**元数据**，不含内容：内容留在本机 `snapshots/write/` 下，
+/// 服务端只据此登记一行引用记录。恢复必须经设备通道下发（阶段 B）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotRef {
+    /// 快照 ID（`SnapshotStore` 的目录名）。
+    pub id: String,
+    /// 被快照文件的**相对路径**（相对会话工作区根）。
+    ///
+    /// 传相对路径而非本机绝对路径：服务端与 UI 都以工作区相对路径为键，
+    /// 绝对路径会让同一文件在不同机器上产生不同键，无法比对与展示。
+    pub path: String,
+    /// 时序语义：`before`（写入前基线）/ `after`。
+    pub kind: String,
+    /// 原文件字节数（新建文件时为 0）。
+    pub size: i64,
 }
 
 /// `write_file` 的 Executor 实现。
@@ -162,21 +189,31 @@ impl Executor for WriteFileExecutor {
         };
 
         // 🔴 措施④：写前快照基线。只对「已存在的文件」做快照——新建文件无内容可回滚。
-        let snapshot_id = match (&self.snapshots, exists) {
-            (Some(store), true) => Some(
-                store
+        //
+        // 快照 ID 与元数据一并构造：服务端要落成一行快照记录并在 UI 展示，
+        // 光有 ID 不够（用户看不出改的是哪个文件），故带上相对路径与大小。
+        let snapshot_ref = match (&self.snapshots, exists) {
+            (Some(store), true) => {
+                let id = store
                     .commit_baseline("write_file", &real)
                     .await
-                    .map_err(|e| ExecError::Io(format!("快照基线失败: {e}")))?,
-            ),
+                    .map_err(|e| ExecError::Io(format!("快照基线失败: {e}")))?;
+                Some(SnapshotRef {
+                    id,
+                    // 用**相对路径**：服务端与 UI 都以工作区相对路径为键。
+                    path: raw_path.to_string_lossy().into_owned(),
+                    kind: "before".to_string(),
+                    size: old_text.len() as i64,
+                })
+            }
             _ => None,
         };
 
         // 🔴 措施③：原子写。失败时目标文件保持原样。
         if let Err(e) = fs_util::atomic_write(&real, &new_content).await {
             // 写入失败 → 无论快照是否成功，都尝试恢复基线，保证「失败即原样」。
-            if let (Some(store), Some(id)) = (&self.snapshots, &snapshot_id) {
-                let _ = store.restore(id).await;
+            if let (Some(store), Some(snap)) = (&self.snapshots, &snapshot_ref) {
+                let _ = store.restore(&snap.id).await;
             }
             return Err(e);
         }
@@ -199,7 +236,7 @@ impl Executor for WriteFileExecutor {
                 overwritten: exists,
                 bytes_written: new_content.len(),
                 diff: d,
-                snapshot: snapshot_id,
+                snapshot: snapshot_ref,
             })
             .map_err(|e| ExecError::Io(e.to_string()))?,
         ))
@@ -213,20 +250,38 @@ pub fn write_file_executor(policy: Arc<Policy>) -> WriteFileExecutor {
 }
 
 /// 供 `edit_file` 复用：读取目标文本 + 快照基线的组合（写入前的统一准备）。
+///
+/// ## 返回 `(原文, Option<SnapshotRef>)`（2026-12 阶段 A）
+///
+/// 原先第二项只有快照 ID（`Option<String>`）。服务端要把端侧快照落成一行记录
+/// 并在 UI 展示，光有 ID 不够——还需要**路径**（否则用户看到一串随机 ID 无从
+/// 判断改的是哪个文件）与**大小**（显示占用）。故改为与 `write_file` 同形的
+/// [`SnapshotRef`]，避免两个写入工具的回传口径漂移。
+///
+/// 因此新增 `raw_path` 入参：快照里要落的是**相对路径**（相对会话工作区根），
+/// 而 `real` 是本机绝对路径，二者不能互推（Windows 绝对路径还会带 `\\?\` 前缀）。
 pub(crate) async fn prepare_write(
     store: Option<&SnapshotStore>,
     tool: &str,
     real: &std::path::Path,
-) -> Result<(String, Option<String>), ExecError> {
+    raw_path: &std::path::Path,
+) -> Result<(String, Option<SnapshotRef>), ExecError> {
     let shown = fs_util::shown(real);
     let (text, _) = fs_util::read_text_file(real, &shown).await?;
     let snap = match store {
-        Some(store) => Some(
-            store
+        Some(store) => {
+            let id = store
                 .commit_baseline(tool, real)
                 .await
-                .map_err(|e| ExecError::Io(format!("快照基线失败: {e}")))?,
-        ),
+                .map_err(|e| ExecError::Io(format!("快照基线失败: {e}")))?;
+            Some(SnapshotRef {
+                id,
+                // 用**相对路径**：与 `write_file` 保持同一口径（服务端/UI 均以此为键）。
+                path: raw_path.to_string_lossy().into_owned(),
+                kind: "before".to_string(),
+                size: text.len() as i64,
+            })
+        }
         None => None,
     };
     Ok((text, snap))

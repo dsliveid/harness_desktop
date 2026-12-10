@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::executor::fs_write::SnapshotRef;
 use crate::executor::{ExecCtx, ExecError, ExecOutput, Executor, Limits, ProgressSink};
 use crate::security::guard::Policy;
 use crate::snapshot::SnapshotStore;
@@ -146,13 +147,24 @@ impl Executor for DeleteFileExecutor {
         //
         //    删除不可逆：write_file 还能靠旧内容回滚，删除一旦落盘原内容就没了。
         //    沿用 S10 铁律「先快照后落盘」—— 宁可删不掉，也不能删了没法救。
-        let snapshot_id = match &self.snapshots {
-            Some(store) => Some(
-                store
+        //
+        //    回传**对象**而非裸 ID（2026-12 阶段 A）：与 write_file / edit_file 同一口径，
+        //    服务端据此落一行快照记录并在 UI 展示，需要路径（相对）与大小。
+        //    大小直接取删除前的 `meta.len()`（此刻文件还在，无需再读一遍内容）。
+        let snapshot: Option<SnapshotRef> = match &self.snapshots {
+            Some(store) => {
+                let id = store
                     .commit_baseline("delete_file", &real)
                     .await
-                    .map_err(|e| ExecError::Io(format!("删除前快照失败（已拒绝删除）: {e}")))?,
-            ),
+                    .map_err(|e| ExecError::Io(format!("删除前快照失败（已拒绝删除）: {e}")))?;
+                Some(SnapshotRef {
+                    id,
+                    // 与写入面同口径：只回传相对路径。
+                    path: raw_path.to_string_lossy().into_owned(),
+                    kind: "before".to_string(),
+                    size: meta.len() as i64,
+                })
+            }
             None => None,
         };
 
@@ -168,15 +180,15 @@ impl Executor for DeleteFileExecutor {
         })?;
 
         let shown = crate::executor::fs_util::shown(&real);
-        let content = match &snapshot_id {
-            Some(id) => format!("已删除 {}（快照 {}，可回滚）", shown.display(), id),
+        let content = match &snapshot {
+            Some(snap) => format!("已删除 {}（快照 {}，可回滚）", shown.display(), snap.id),
             None => format!("已删除 {}", shown.display()),
         };
 
         Ok(ExecOutput::untrusted(serde_json::json!({
             "content": content,
             "path": shown.to_string_lossy(),
-            "snapshot": snapshot_id,
+            "snapshot": snapshot,
         })))
     }
 }
@@ -221,6 +233,36 @@ mod tests {
         );
         let text = out.result["content"].as_str().unwrap_or_default();
         assert!(text.contains("已删除"), "回显应说明已删除，实际 {text}");
+    }
+
+    /// 阶段 A 回归哨兵：`snapshot` 必须是**对象**（不是裸 ID 字符串），
+    /// 带相对路径、`kind=before` 与删除前文件大小。
+    #[tokio::test]
+    async fn snapshot_is_object_with_path_and_before_kind() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let body = b"tmp-content";
+        tokio::fs::write(tmp.path().join("probe.txt"), body)
+            .await
+            .expect("setup");
+
+        let exec = DeleteFileExecutor::new(
+            Arc::new(Policy::new(vec![tmp.path().to_path_buf()], Vec::new())),
+            Some(Arc::new(SnapshotStore::new(tmp.path().join("snapshots")))),
+        );
+        let out = exec
+            .execute(&ctx(), &json!({"path": "probe.txt"}), &NoopSink)
+            .await
+            .expect("删除已存在文件应成功");
+
+        let snap = &out.result["snapshot"];
+        assert!(snap.is_object(), "snapshot 必须是对象，实际 {snap}");
+        assert_eq!(snap["path"], "probe.txt", "必须回传相对路径");
+        assert_eq!(snap["kind"], "before");
+        assert_eq!(snap["size"].as_i64(), Some(body.len() as i64));
+        assert!(
+            !snap["id"].as_str().unwrap_or_default().is_empty(),
+            "快照 ID 不能为空，实际 {snap}"
+        );
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ pub use executor::fs_grep::{GrepExecutor, GrepResult, DEFAULT_GREP_HITS, MAX_CON
 pub use executor::fs_outline::{FileOutlineExecutor, OutlineItem, OutlineResult};
 pub use executor::fs_read::{ReadFileExecutor, ReadFileResult, DEFAULT_READ_LIMIT, MAX_READ_LIMIT};
 pub use executor::fs_util::{READ_MAX_BYTES, SEARCH_MAX_FILE_BYTES, WRITE_MAX_BYTES};
-pub use executor::fs_write::{WriteFileExecutor, WriteFileResult};
+pub use executor::fs_write::{SnapshotRef, WriteFileExecutor, WriteFileResult};
 pub use executor::{
     DenyReason, ExecCtx, ExecError, ExecOutput, Executor, Limits, NoopSink, ProgressSink,
     SourceTrust,
