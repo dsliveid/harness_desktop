@@ -79,6 +79,22 @@ impl Default for HeartbeatPolicy {
 /// 心跳控制行的 `op` 值。
 pub const OP_HEARTBEAT: &str = "heartbeat";
 
+/// 握手（welcome）控制行的 `op` 值。
+///
+/// ## 为什么需要它（2026-12 修的真实缺陷）
+///
+/// `SupervisorEvent::Connected` 只发给 `SupervisorObserver`，而宿主拉起的 Runner 走
+/// `run_cli` → `NoopObserver`，事件**被直接丢弃**。后果有两个，且都在真机日志里可见：
+/// - 宿主的 `device_status.device_id` 永远填不上 → 界面上「设备 ID 未上报」；
+/// - 端侧**没有任何**「握手成功」的磁盘证据（实测 `runner.log` 启动后一片空白，
+///   服务端到底连上没有只能靠反推）。
+///
+/// 复用既有的 stdout 控制行通道把 welcome 回传，宿主即可拿到 `device_id` 与心跳节奏，
+/// 并写下一行 host.log，让「配对后到底连上没有」成为可自证的事实。
+///
+/// 行内**只含 device_id 与心跳秒数**，绝不含令牌。
+pub const OP_WELCOME: &str = "welcome";
+
 /// 当前 Unix 毫秒。时钟回拨（早于 1970）时退化为 0，绝不 panic。
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -116,6 +132,50 @@ pub fn is_heartbeat_control_line(line: &str) -> bool {
                 .map(|op| op == OP_HEARTBEAT)
         })
         .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// 握手（welcome）控制行：Runner → 宿主 的「握手成功 + 我是哪台设备」回传
+// ---------------------------------------------------------------------------
+//
+// 与心跳控制行**同族、同通道**（stdout），因此两侧共用同一份判定风格，
+// 宿主不会因为「新 op 忘了处理」而把它当普通日志刷进 UI 面板。
+
+/// 构造一行握手控制行（**不含**换行符）。
+///
+/// 只携带 `device_id` 与心跳节奏（秒）：
+/// - `device_id` 让宿主的 `device_status.device_id` 有值可报（修「设备 ID 未上报」）；
+/// - `heartbeat_s` 让宿主能在日志里记下**实际生效**的节奏，与服务端对账。
+///
+/// 🔴 绝不携带令牌：这是 stdout 明文通道，令牌只走 stdin 首行 auth。
+pub fn welcome_control_line(device_id: &str, heartbeat_s: u64) -> String {
+    // 手拼而非 serde_json：与控制行的既有风格一致（字段少、格式需被单测钉死）。
+    // device_id 由服务端分配（十六进制串），但仍做一次最小转义以防未来格式变化。
+    let id = device_id.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("{{\"op\":\"{OP_WELCOME}\",\"device_id\":\"{id}\",\"heartbeat_s\":{heartbeat_s}}}")
+}
+
+/// 解析握手控制行；不是握手行或者结构不合法都返回 `None`（绝不 panic）。
+///
+/// 返回 `(device_id, heartbeat_s)`。`device_id` 允许为空串（服务端未回传时宿主
+/// 至少能记下「握手成功」这个事实），但**不允许缺失字段** —— 缺失说明格式漂移，
+/// 宁可返回 `None` 让它当普通日志，也不要把半条事实写进宿主状态。
+pub fn parse_welcome_control_line(line: &str) -> Option<(String, u64)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    if v.get("op").and_then(|op| op.as_str()) != Some(OP_WELCOME) {
+        return None;
+    }
+    let device_id = v.get("device_id")?.as_str()?.to_string();
+    // heartbeat_s 缺失按 0 处理（宿主只用于展示，不该因这个可选字段丢掉握手事实）
+    let heartbeat_s = v
+        .get("heartbeat_s")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    Some((device_id, heartbeat_s))
 }
 
 #[cfg(test)]
@@ -207,5 +267,80 @@ mod tests {
         assert!(is_heartbeat_control_line(
             r#"{"op":"heartbeat","at_ms":9,"seq":1}"#
         ));
+    }
+
+    // ---------- 握手（welcome）控制行：格式、往返与解析 ----------
+
+    #[test]
+    fn welcome_control_line_shape_is_stable() {
+        // 线上形状被钉死：宿主 `pump_lines` 靠它把「握手成功」变成可自证的事实。
+        let line = welcome_control_line("226eff4dce5d369cd029351f30bbb088", 15);
+        assert_eq!(
+            line,
+            r#"{"op":"welcome","device_id":"226eff4dce5d369cd029351f30bbb088","heartbeat_s":15}"#
+        );
+        // 必须是合法 JSON（宿主用 serde 解析，不是字符串拼接）
+        let v: serde_json::Value = serde_json::from_str(&line).expect("必须是合法 JSON");
+        assert_eq!(v["op"], "welcome");
+    }
+
+    #[test]
+    fn welcome_control_line_round_trips_through_parser() {
+        // 🔴 构造与解析自洽：两侧任一方改了字段名，这条立刻红。
+        let (id, hb) = parse_welcome_control_line(&welcome_control_line("dev-1", 15)).unwrap();
+        assert_eq!(id, "dev-1");
+        assert_eq!(hb, 15);
+        // 前后空白同样容忍（管道传输）
+        let (id2, _) = parse_welcome_control_line(&format!("  {}  ", welcome_control_line("d", 3)))
+            .unwrap();
+        assert_eq!(id2, "d");
+    }
+
+    #[test]
+    fn welcome_parser_escapes_quotes_in_device_id() {
+        // device_id 由服务端分配，但仍要防「含引号把 JSON 拼坏」导致宿主解析失败。
+        let weird = r#"a"b\c"#;
+        let line = welcome_control_line(weird, 15);
+        let (id, _) = parse_welcome_control_line(&line).expect("转义后必须仍可解析");
+        assert_eq!(id, weird);
+    }
+
+    #[test]
+    fn welcome_parser_rejects_non_welcome_lines() {
+        // 绝不能把心跳行/日志行/诱饵当成握手，否则宿主会写入错误的 device_id。
+        for line in [
+            "",
+            "   ",
+            "[runner:out] hello",
+            r#"{"op":"heartbeat","at_ms":1}"#,
+            r#"{"op":"welcome_typo","device_id":"x"}"#,
+            r#"{"op":"WELCOME","device_id":"x"}"#,
+            // 缺 device_id 字段：说明格式漂移，宁可当普通日志
+            r#"{"op":"welcome","heartbeat_s":15}"#,
+            // device_id 类型不对
+            r#"{"op":"welcome","device_id":123}"#,
+            "welcome ok",
+        ] {
+            assert!(
+                parse_welcome_control_line(line).is_none(),
+                "不该被解析为握手控制行：{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_parser_tolerates_missing_heartbeat_seconds() {
+        // heartbeat_s 只是展示字段，缺失不该丢掉「握手成功」这个更有价值的事实。
+        let (id, hb) = parse_welcome_control_line(r#"{"op":"welcome","device_id":"dev-2"}"#).unwrap();
+        assert_eq!(id, "dev-2");
+        assert_eq!(hb, 0);
+    }
+
+    #[test]
+    fn welcome_parser_accepts_empty_device_id() {
+        // 空 id 仍代表「握手成功」，宿主据此至少能打心跳点并落日志。
+        let (id, hb) = parse_welcome_control_line(&welcome_control_line("", 15)).unwrap();
+        assert_eq!(id, "");
+        assert_eq!(hb, 15);
     }
 }

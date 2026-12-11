@@ -499,10 +499,22 @@ impl<C: Connector, S: Sleeper> Supervisor<C, S> {
                 Ok(mut link) => {
                     // 连上就清零：一次成功足以证明网络与令牌都正常，历史失败不再累计。
                     attempt = 0;
+                    let hb = link.heartbeat();
+                    let device_id = link.device_id().to_string();
                     observer.on_event(SupervisorEvent::Connected {
-                        device_id: link.device_id().to_string(),
-                        heartbeat: link.heartbeat(),
+                        device_id: device_id.clone(),
+                        heartbeat: hb,
                     });
+                    // 🔴 必须回传宿主（2026-12 修的真实缺陷，勿删）：
+                    //
+                    // `SupervisorEvent::Connected` 只到 `SupervisorObserver`，而宿主拉起的
+                    // Runner 走 `run_cli` → `NoopObserver`，事件**被直接丢弃**。于是宿主
+                    // 永远拿不到 device_id（界面显示「设备 ID 未上报」），磁盘上也没有任何
+                    // 「握手成功」的证据（实测 `runner.log` 启动后一片空白）。
+                    //
+                    // 这里与控制行走同一条 stdout 通道，宿主 `pump_lines` 会识别它并落到
+                    // host.log —— 从此「配对后到底连上没有」是可自证的事实，不必反推。
+                    emit_welcome_control(&device_id, hb.interval.as_secs());
 
                     let connected_at = Instant::now();
                     let err =
@@ -638,22 +650,39 @@ fn classify_disconnect(err: &TransportError) -> &'static str {
 /// 真正的链路健康由 ping/pong 判定。因此这里绝不让写失败打断心跳循环 ——
 /// 否则管道问题会伪装成网络故障，把重连决策带偏。
 fn emit_heartbeat_control() {
+    let line = crate::heartbeat::heartbeat_control_line(crate::heartbeat::now_ms());
+    write_control_line(&line);
+    debug!("心跳控制行已上报到 stdout");
+}
+
+/// 把一行控制文本写到 stdout（**不含令牌**），失败只记 debug。
+///
+/// 抽成函数的原因：心跳与握手两条控制行必须**共用同一套写入与 flush 语义** ——
+/// stdout 被当作管道时默认全缓冲，漏 flush 会让宿主迟迟收不到（握手行尤其致命：
+/// 一次连接只发一行，憋在缓冲区就等于没发）。
+fn write_control_line(line: &str) {
     use std::io::Write as _;
 
-    let line = crate::heartbeat::heartbeat_control_line(crate::heartbeat::now_ms());
     let mut out = std::io::stdout();
     match out
         .write_all(line.as_bytes())
         .and_then(|_| out.write_all(b"\n"))
     {
         Ok(()) => {
-            // 立刻 flush：stdout 被当作管道时默认全缓冲，不 flush 会把控制行
-            // 憋在缓冲区里，宿主迟迟收不到 → 心跳看起来是「旧」的。
+            // 立刻 flush（原因见上）
             let _ = out.flush();
-            debug!("心跳控制行已上报到 stdout");
         }
-        Err(e) => debug!(error = %e, "心跳控制行写入 stdout 失败（不视为链路故障）"),
+        Err(e) => debug!(error = %e, "控制行写入 stdout 失败（不视为链路故障）"),
     }
+}
+
+/// 上报「握手成功 + 我是哪台设备」给宿主（见 `heartbeat::OP_WELCOME`）。
+///
+/// 与心跳同策略：写失败**绝不打断连接** —— 管道问题不该伪装成网络故障，
+/// 真正的链路健康由 ping/pong 判定。
+fn emit_welcome_control(device_id: &str, heartbeat_s: u64) {
+    let line = crate::heartbeat::welcome_control_line(device_id, heartbeat_s);
+    write_control_line(&line);
 }
 
 /// 一条连接的生命周期内循环：按服务端下发节奏发心跳，并盯住对端帧/静默。

@@ -37,6 +37,8 @@ import { promises as fs, createReadStream } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { resolveBackendOrigin } from './dev-backend.mjs'
+
 const here = path.dirname(fileURLToPath(import.meta.url))
 
 /** esbuild dev 产物目录（与 build-baseline 的 dist-baseline 刻意分离，见文件头注释） */
@@ -49,8 +51,7 @@ const PORT = readPortArg()
 const DEV_ORIGIN = `http://localhost:${PORT}`
 
 /**
- * 后端（harness_go 服务端）默认基址：127.0.0.1:5611，与 hd-host 的
- * `bootstrap::default_http_url()` 保持同源同端口（那里刻意用 127.0.0.1 而非 localhost）。
+ * 后端（harness_go 服务端）反代上游：**不再写死**，改为跟随壳里真正保存的配对档案。
  *
  * 为什么 dev server 要反代 /healthz（这条极易被忽略）：
  * baseline 的 `probeServer()` 用 `location.origin + '/healthz'` 探测（见 src/baseline/main.ts），
@@ -58,8 +59,47 @@ const DEV_ORIGIN = `http://localhost:${PORT}`
  * 探测会打到本 dev server 身上 → 404 → 界面永远显示「服务端不可达」，把真实状态掩盖成假故障。
  * 因此这里把 /healthz 反代到真后端：后端活着就透传真 JSON，死了就 502 且如实说明。
  * 🔴 绝不返回伪造的 `{"status":"ok"}`：伪装健康是本项目明令禁止的（tone 语义同理）。
+ *
+ * ## 为什么"跟随档案"而不是写死 127.0.0.1:5611（真机踩过）
+ * 壳在配对时把用户填的服务端地址（如 `http://192.168.200.97:5611`）写进配对档案，
+ * 之后**连的也是这台**；而写死的上游让 dev 页去探测**另一台**（本机 5611）。
+ * 结果：后端明明活着、配对也成功，界面却红字写着「服务端不可达（HTTP 502）」——
+ * 一个「反代打错上游」的配置问题被伪装成了「服务端挂了」的故障，排查方向直接跑偏。
+ * 改为跟随档案后，「壳连哪台 = dev 页探测哪台」，这类假故障从根上消失。
+ *
+ * 解析优先级与降级口径见 `dev-backend.mjs`（纯函数 + 单测）。此处只做薄封装：
+ * 读真实 env/平台、非法 `--backend` 硬失败、上游变更时打一次日志。
  */
-const BACKEND_ORIGIN = readArg('--backend') ?? 'http://127.0.0.1:5611'
+let lastBackend = null
+
+/**
+ * 解析当前反代上游；`--backend` 非法 → 硬失败退出（与 `--port` 同样的显式失败风格）。
+ *
+ * 每次调用都重解析（与 `loadDevCsp()` 每次重读配置同口径）：dev 期重新配对/换服务端后，
+ * 刷新页面即生效，不必重启 dev server。档案读取是几百字节的本地 IO，成本可忽略。
+ */
+function currentBackend() {
+  let resolved
+  try {
+    resolved = resolveBackendOrigin()
+  } catch (err) {
+    // 只在**显式参数**写错时走到这里：用户亲手传的值不能被静默忽略
+    console.error(`[hd-dev] ${err.message}`)
+    process.exit(1)
+  }
+  // 上游/来源变化时打一次日志（每次请求都打会刷屏，切换时才是用户真正需要看见的信息）
+  if (!lastBackend || lastBackend.origin !== resolved.origin) {
+    const how =
+      resolved.source === 'arg'
+        ? '来自 --backend 参数'
+        : resolved.source === 'profile'
+          ? '来自壳内配对档案（server_base_url）'
+          : `回退默认址（原因：${resolved.note}）`
+    console.log(`[hd-dev] /healthz 反代上游 → ${resolved.origin}（${how}）`)
+  }
+  lastBackend = resolved
+  return resolved
+}
 
 /** 只接受本机 Host，防 DNS rebinding；同时兼容 localhost 解析成 ::1 的情况 */
 const ALLOWED_HOSTS = new Set([
@@ -269,12 +309,15 @@ function openEventStream(req, res) {
  * 只放行 `/healthz` 一个路径（白名单，不做通用代理）：dev server 的职责是服务前端，
  * 不是当通用 HTTP 代理 —— 通用代理会顺带暴露后端全部鉴权端点给任意本机页面。
  * 用原生 fetch（Node 20 内置）而不是 node:http.request：少一层事件式样板，超时也能用 AbortSignal 表达。
+ *
+ * 上游每次请求重新解析（见 `currentBackend()`）：换服务端/重新配对后刷新即生效。
  */
 async function proxyHealthz(res) {
+  const backend = currentBackend()
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), 3000)
   try {
-    const upstream = await fetch(`${BACKEND_ORIGIN}/healthz`, {
+    const upstream = await fetch(`${backend.origin}/healthz`, {
       signal: ac.signal,
       // 不转发浏览器的 Cookie/鉴权头：/healthz 是公开探针，转发反会带来凭据泄露面
       headers: { accept: 'application/json' },
@@ -283,20 +326,27 @@ async function proxyHealthz(res) {
     res.writeHead(upstream.status, {
       'Content-Type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      // 让前端 devtools 一眼看出这是反代结果而非本 dev server 自己答的
-      'X-HD-Dev-Proxy': BACKEND_ORIGIN,
+      // 让前端 devtools 一眼看出这是反代结果、打的是哪台、上游来源是什么
+      'X-HD-Dev-Proxy': `${backend.origin} (${backend.source})`,
     })
     res.end(body)
   } catch (err) {
     const aborted = err instanceof Error && err.name === 'AbortError'
-    // 如实报故障：前端 probeServer 会把非 2xx 判成 down，界面显示「服务端不可达」——这正是事实
-    res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+    // 如实报故障：前端 probeServer 会把非 2xx 判成 down，界面显示「服务端不可达」——这正是事实。
+    // detail 里带上上游 URL 与来源，避免下次又去怀疑"服务端挂了"而不是"上游配错了"。
+    res.writeHead(502, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-HD-Dev-Proxy': `${backend.origin} (${backend.source})`,
+    })
     res.end(
       JSON.stringify({
         status: 'dev-proxy-error',
         detail: aborted
-          ? `后端探针超时（>3s）：${BACKEND_ORIGIN}/healthz`
-          : `后端不可达：${BACKEND_ORIGIN}/healthz（${err.message}）`,
+          ? `后端探针超时（>3s）：${backend.origin}/healthz`
+          : `后端不可达：${backend.origin}/healthz（${err.message}）`,
+        upstream: backend.origin,
+        upstream_source: backend.source,
       }),
     )
   } finally {
@@ -449,6 +499,10 @@ async function main() {
   //   典型案例：Tauri beforeDevCommand 重复拉起、两个终端并行 npm run dev。
   //   故先把「本进程到底能不能用这个端口」这个廉价且无副作用的问题问清楚，
   //   确认成功后才有资格动任何共享状态的磁盘内容。
+  // 先解析反代上游：这是纯只读且最廉价的一步，能最早暴露写错的 `--backend`
+  // （非法即 exit(1)，绝不带着错误配置起服务）。
+  currentBackend()
+
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     // 不绑 host = 双栈监听：Windows 上 `localhost` 可能解析为 ::1，
@@ -490,6 +544,10 @@ async function main() {
   }
   console.log('[hd-dev] dev server 已启动 ' + DEV_ORIGIN)
   console.log(`[hd-dev] 页面：${DEV_ORIGIN}/`)
+  // 上游已在 currentBackend() 里打印过一行；这里再明示探针路径，便于 devtools 对照
+  if (lastBackend) {
+    console.log(`[hd-dev] 健康探针：${DEV_ORIGIN}/healthz → ${lastBackend.origin}/healthz`)
+  }
   if (ok) {
     console.log(`[hd-dev] 产物：${path.relative(here, DEV_OUT)}（esbuild watch 中，改 src/** 自动重建并刷新）`)
   } else {

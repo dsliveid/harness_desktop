@@ -510,20 +510,10 @@ fn prepare_web_ui_entry(state: &HostState, target: &str) -> String {
 ///
 /// 两者都拿不到才返回空串（此时服务端保守降级，是安全的默认）。
 fn device_id_of(state: &HostState) -> String {
-    if let Some(id) = state.handshake_device_id() {
-        if !id.trim().is_empty() {
-            return id;
-        }
-    }
-    // 档案读取失败按「无 device_id」处理（不阻断签票）：ticket 仍能签，
-    // 只是会话降级 —— 比让用户完全进不去 Web UI 更好。
-    use crate::profile::ProfileStore;
-    crate::profile::FileProfileStore::with_default_path()
-        .load()
-        .ok()
-        .flatten()
-        .map(|p| p.device_id)
-        .unwrap_or_default()
+    // 🔴 单一口径：与 `device_status` 共用 `commands::resolved_device_id`
+    // （内存握手 → Runner 上报 → 配对档案）。此处原先自带一份「两级取值」实现，
+    // 与本轮新接通的第三级不同源，两份逻辑并存必然漂移。
+    crate::commands::resolved_device_id(state).unwrap_or_default()
 }
 
 /// 原生登录（契约一：登录只在原生）。

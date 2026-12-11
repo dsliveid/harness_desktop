@@ -741,6 +741,13 @@ impl HostState {
     }
 
     /// 记录握手结果（由 Runner 事件回调调用）。
+    ///
+    /// ⚠️ 2026-12 查实的死代码：全仓**没有任何生产调用**（宿主拉起的 Runner 走
+    /// `NoopObserver`，`SupervisorEvent::Connected` 被丢弃）。真实握手事实现在经
+    /// stdout `welcome` 控制行落到 [`crate::daemon::RuntimeStats::set_handshake`]。
+    ///
+    /// 本方法保留作为「未来若把 observer 接进宿主」的入口，但**不要再从它推断
+    /// 任何现状**；读取请统一走 [`crate::commands::resolved_device_id`]。
     pub fn set_handshake(&self, device_id: Option<String>, protocol_ok: bool) {
         *self.device_id.write().unwrap_or_else(|e| e.into_inner()) = device_id;
         *self.protocol_ok.write().unwrap_or_else(|e| e.into_inner()) = protocol_ok;
@@ -1384,8 +1391,69 @@ pub fn open_web_ui_target() -> Option<String> {
     Some(profile_base_url())
 }
 
+/// 当前设备 ID 的**唯一取值口径**（供 `device_status` 与 ticket 签票共用）。
+///
+/// ## 🔴 为什么需要三级取值（2026-12 修的真实缺陷）
+///
+/// `HostState::set_handshake` **全仓无生产调用**，因此只读内存握手结果会让
+/// `device_status.device_id` **恒为 `None`** —— 界面上永久显示「（设备 ID 未上报）」，
+/// 哪怕配对成功、`profile.json` 里明明记着这台设备的 id。真机截图正是这个状态。
+///
+/// 服务端兑换 ticket 时还要按 device_id 查 devices 表决定签 `web_session` 还是降级，
+/// 空串会把桌面端当成移动端（建项目 403、审批被拒），所以这条链路也不能只读内存。
+///
+/// 取值顺序（高 → 低）：
+/// 1. `state.device_id`：内存握手结果（若将来把 observer 接进宿主，这里最实时，
+///    能反映服务端重配后的新 id）；
+/// 2. `state.stats.handshake_device_id()`：Runner 经 stdout `welcome` 控制行上报的
+///    **真实握手事实**（本轮新接通的通路，正常运行时就是它）；
+/// 3. `profile.json` 的 `device_id`：配对时写入的**持久事实**，冷启动/未握手时兜底；
+///
+/// 三级都拿不到才返回 `None`（前端显示「未上报」，此时确实没有任何事实可报）。
+pub fn resolved_device_id(state: &HostState) -> Option<String> {
+    resolved_device_id_with(state, &crate::profile::FileProfileStore::with_default_path())
+}
+
+/// 可注入档案源版本（单测用，避免读到宿主机真实的 `profile.json` 而让断言飘）。
+///
+/// 生产唯一入口是 [`resolved_device_id`]（默认档案路径）；本函数只把「第③级从哪读」
+/// 抽成参数，取值口径本身完全一致，不存在第二份逻辑。
+pub fn resolved_device_id_with(
+    state: &HostState,
+    profile_store: &dyn crate::profile::ProfileStore,
+) -> Option<String> {
+    // ① 内存握手结果（空串视为无值：历史上有人写入过空串）
+    if let Some(id) = state.handshake_device_id() {
+        if !id.trim().is_empty() {
+            return Some(id);
+        }
+    }
+    // ② Runner 上报的握手事实（stdout welcome 控制行）
+    if let Some(id) = state.stats.handshake_device_id() {
+        if !id.trim().is_empty() {
+            return Some(id);
+        }
+    }
+    // ③ 配对档案（持久事实）。读取失败按「无 device_id」处理：
+    //    不阻断签票/展示，比让用户完全进不去 Web UI 更好。
+    profile_store
+        .load()
+        .ok()
+        .flatten()
+        .map(|p| p.device_id)
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// `device_status`：设备/配对状态。
 pub fn device_status(state: &HostState) -> DeviceStatusResponse {
+    device_status_with(state, &crate::profile::FileProfileStore::with_default_path())
+}
+
+/// 可注入档案源版本（单测用）。
+pub fn device_status_with(
+    state: &HostState,
+    profile_store: &dyn crate::profile::ProfileStore,
+) -> DeviceStatusResponse {
     // 读密钥链可能失败（被锁/无权限）。失败时按「未知 → 未配对」处理：
     // 报「已配对」会让用户以为不需要重新登录，实际谁都连不上。
     let paired = matches!(state.vault.get(), Ok(Some(_)));
@@ -1402,11 +1470,7 @@ pub fn device_status(state: &HostState) -> DeviceStatusResponse {
         // 🔴 登录态独立判定，绝不从 paired 推导（两者失败模式不同）。
         signed_in: state.signed_in(),
         online,
-        device_id: state
-            .device_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        device_id: resolved_device_id_with(state, profile_store),
         app_version: SHELL_VERSION.to_string(),
         protocol_ok: *state.protocol_ok.read().unwrap_or_else(|e| e.into_inner()),
         user_label: state.user_label(),
@@ -2537,13 +2601,19 @@ mod tests {
         assert_eq!(plan_baseline_stage(true, true), SignedIn);
     }
 
+    /// 单测统一用**空的**内存档案源：绝不读宿主机真实 `profile.json`，
+    /// 否则「本机已配对」会让断言随环境漂移（这正是 `device_status` 旧实现的老问题）。
+    fn empty_profile() -> crate::profile::MemoryProfileStore {
+        crate::profile::MemoryProfileStore::new()
+    }
+
     #[test]
     fn device_status_reports_unpaired_initially() {
         let st = state();
-        let r = device_status(&st);
+        let r = device_status_with(&st, &empty_profile());
         assert!(!r.paired);
         assert!(!r.online);
-        assert!(r.device_id.is_none());
+        assert!(r.device_id.is_none(), "无任何事实来源时必须回 None");
         assert!(r.protocol_ok, "未握手前不该报协议不通过");
         assert_eq!(r.app_version, SHELL_VERSION);
     }
@@ -2551,7 +2621,7 @@ mod tests {
     #[test]
     fn device_status_reflects_vault_and_never_exposes_token() {
         let st = paired_state();
-        let r = device_status(&st);
+        let r = device_status_with(&st, &empty_profile());
         assert!(r.paired);
         // 🔴 序列化后的 JSON 里绝不能出现令牌子串（结构体本身没有 token 字段，
         // 这条断言防的是「以后有人顺手加了一个 token 字段」）。
@@ -2571,22 +2641,97 @@ mod tests {
         let st = state();
         st.stats.set_state(RunnerState::Running);
         // 未收到心跳（0）但子进程在跑 → 视为在线。
-        assert!(device_status(&st).online);
+        assert!(device_status_with(&st, &empty_profile()).online);
 
         // 心跳新鲜 → 在线。
         st.stats.mark_heartbeat();
-        assert!(device_status(&st).online);
+        assert!(device_status_with(&st, &empty_profile()).online);
 
         // 心跳过旧 → 离线：这样才能反映「子进程还在但已经连不上服务端」。
         st.stats.last_heartbeat_ms.store(
             crate::daemon::now_ms() - HEARTBEAT_STALE_MS - 1,
             std::sync::atomic::Ordering::Relaxed,
         );
-        assert!(!device_status(&st).online);
+        assert!(!device_status_with(&st, &empty_profile()).online);
 
         // 子进程已退出 → 离线。
         st.stats.set_state(RunnerState::Stopped);
-        assert!(!device_status(&st).online);
+        assert!(!device_status_with(&st, &empty_profile()).online);
+    }
+
+    /// 🔴 本轮核心回归：设备 ID 三级取值（内存握手 → Runner 上报 → 配对档案）。
+    ///
+    /// 改动前只读内存且**无任何生产代码写入**它 → 恒 `None` → 界面永久
+    /// 显示「（设备 ID 未上报）」，哪怕配对档案里明明记着这台设备。
+    #[test]
+    fn resolved_device_id_falls_back_through_three_sources() {
+        use crate::profile::{MemoryProfileStore, Profile, ProfileStore};
+
+        let st = state();
+
+        // ③ 只有档案 → 用档案（这是真机最常见的实际情况）
+        let profile = MemoryProfileStore::new();
+        profile
+            .save(&Profile::new(
+                "http://192.168.200.97:5611",
+                "ws://192.168.200.97:5611/api/v1/devices/ws",
+                "from-profile",
+                1,
+                0,
+            ))
+            .unwrap();
+        assert_eq!(
+            resolved_device_id_with(&st, &profile).as_deref(),
+            Some("from-profile")
+        );
+
+        // ② Runner 上报的握手事实优先于档案
+        st.stats.set_handshake(Some("from-welcome".to_string()), 15);
+        assert_eq!(
+            resolved_device_id_with(&st, &profile).as_deref(),
+            Some("from-welcome"),
+            "Runner 上报的实时握手必须覆盖档案里的持久值"
+        );
+
+        // ① 内存握手结果优先级最高
+        st.set_handshake(Some("from-memory".to_string()), true);
+        assert_eq!(
+            resolved_device_id_with(&st, &profile).as_deref(),
+            Some("from-memory")
+        );
+    }
+
+    /// 空串不算事实：三级都只有空串时仍应回 `None`（否则界面会显示「已绑定设备 （离线）」）。
+    #[test]
+    fn resolved_device_id_treats_blank_as_absent() {
+        use crate::profile::{MemoryProfileStore, Profile, ProfileStore};
+
+        let st = state();
+        st.set_handshake(Some("   ".to_string()), true);
+        st.stats.set_handshake(Some(String::new()), 15);
+
+        let profile = MemoryProfileStore::new();
+        profile
+            .save(&Profile::new(
+                "http://h:5611",
+                "ws://h:5611/ws",
+                "",
+                1,
+                0,
+            ))
+            .unwrap();
+
+        assert!(
+            resolved_device_id_with(&st, &profile).is_none(),
+            "空白值必须被跳过，不能当成有效设备 ID"
+        );
+    }
+
+    /// 档案读取失败（空档案源 = 从未配对）不得 panic，只回 `None`。
+    #[test]
+    fn resolved_device_id_tolerates_missing_profile() {
+        let st = state();
+        assert!(resolved_device_id_with(&st, &empty_profile()).is_none());
     }
 
     #[test]

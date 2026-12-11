@@ -226,6 +226,10 @@ pub struct RuntimeStats {
     /// `pub(crate)` 而非完全私有：command 层要按「心跳是否过旧」判定在线状态，
     /// 需要能写入一个来自 Runner 事件的时间戳；对外仍只暴露 [`RuntimeStats::last_heartbeat_ms`] 读接口。
     pub(crate) last_heartbeat_ms: AtomicU64,
+    /// 握手得到的设备 ID（`None` = 从未握手）。
+    handshake: std::sync::RwLock<Option<String>>,
+    /// 握手协商到的心跳间隔（秒）。
+    handshake_heartbeat_s: AtomicU64,
 }
 
 impl Default for RuntimeStats {
@@ -234,6 +238,8 @@ impl Default for RuntimeStats {
             state: Mutex::new(RunnerState::Stopped),
             restarts: AtomicU64::new(0),
             last_heartbeat_ms: AtomicU64::new(0),
+            handshake: std::sync::RwLock::new(None),
+            handshake_heartbeat_s: AtomicU64::new(0),
         }
     }
 }
@@ -262,6 +268,35 @@ impl RuntimeStats {
     /// 记录一次心跳（Runner 上报，或宿主侧观测到子进程存活）。
     pub fn mark_heartbeat(&self) {
         self.last_heartbeat_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// 记录一次握手成功（Runner 经 stdout welcome 控制行上报）。
+    ///
+    /// ## 为什么必须在宿主侧留一份
+    ///
+    /// `HostState::set_handshake` **全仓无生产调用**（2026-12 查实），于是 `device_status`
+    /// 的 `device_id` 恒为 `None`、界面永远显示「设备 ID 未上报」，哪怕配对档案里
+    /// 明明记着这台设备的 id。本字段是接上那根线之后的事实落点。
+    ///
+    /// 存 `Option<String>` 而非空串：`None` = 从未握手（冷启动瞬间），
+    /// `Some("")` = 握手成功但服务端没回 id（两者语义不同，见 [`Self::handshake_device_id`]）。
+    pub fn set_handshake(&self, device_id: Option<String>, heartbeat_s: u64) {
+        *self.handshake.write().unwrap_or_else(|e| e.into_inner()) = device_id;
+        self.handshake_heartbeat_s
+            .store(heartbeat_s, Ordering::Relaxed);
+        // 握手本身就是「链路此刻真的通」的强证据：顺带打一次心跳点，
+        // 否则从 spawn 到首个 ping/pong 之间会有一段时间 online 判定悬空。
+        self.mark_heartbeat();
+    }
+
+    /// 握手得到的设备 ID（未握手为 `None`）。
+    pub fn handshake_device_id(&self) -> Option<String> {
+        self.handshake.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 握手协商到的心跳间隔（秒，`0` 表示未握手或未提供）。
+    pub fn handshake_heartbeat_s(&self) -> u64 {
+        self.handshake_heartbeat_s.load(Ordering::Relaxed)
     }
 }
 
@@ -879,9 +914,28 @@ pub async fn pump_lines<R>(
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
-                // 心跳控制行：只打点，不进日志。判定与构造共用 hd-runner 的同一份
+                // 心跳/握手控制行：只打点，不进日志。判定与构造共用 hd-runner 的同一份
                 // 实现，避免两端各拼一份字符串字面量后静默失配。
                 if let Some(stats) = stats.as_ref() {
+                    // 🔴 先判握手行（2026-12 新增）：它是**每连接一次**的关键事实，
+                    //    一旦漏掉，`device_status.device_id` 会一直为空、界面显示
+                    //    「设备 ID 未上报」，而 host.log 里也看不到「到底连上没有」。
+                    if let Some((device_id, heartbeat_s)) =
+                        hd_runner::heartbeat::parse_welcome_control_line(&line)
+                    {
+                        // 空 id 也要记：至少证明「握手成功」这个事实（服务端可能不回 id）
+                        stats.set_handshake(Some(device_id.clone()), heartbeat_s);
+                        // 🔴 必须落盘：这是端侧「配对后到底连上没有」的第一个磁盘证据。
+                        //    此前事件只进内存 ring，`runner.log` 里一片空白，只能反推。
+                        tracing::info!(
+                            target: "hd_host::daemon",
+                            device_id = %device_id,
+                            heartbeat_s = heartbeat_s,
+                            "Runner 握手成功（收到 welcome 控制行）"
+                        );
+                        sink.push(format!("{prefix} <握手成功：设备 {device_id}>"));
+                        continue;
+                    }
                     if hd_runner::heartbeat::is_heartbeat_control_line(&line) {
                         stats.mark_heartbeat();
                         // 降级为 debug 而非直接消失：排障时仍能 -v 看到「确实收到了」，
@@ -1343,6 +1397,98 @@ mod tests {
         );
         assert!(logs[0].contains("\"op\":\"auth\""));
         assert!(logs[6].contains("heartbeat ok"));
+    }
+
+    // ---------- 握手（welcome）控制行：设备 ID 落点 / 打心跳点 / 不误触发 ----------
+
+    /// 🔴 本轮核心回归断言：stdout 出现 welcome 行 → 宿主持有 device_id 与心跳节奏。
+    ///
+    /// 改动前 `device_status.device_id` 恒为 `None`（`set_handshake` 无生产调用），
+    /// 界面永久显示「设备 ID 未上报」；这条断言把那条断掉的线钉住。
+    #[tokio::test]
+    async fn pump_lines_records_handshake_from_welcome_line() {
+        let (ring, sink) = sink_pair(LOG_RING_CAPACITY);
+        let stats = Arc::new(RuntimeStats::default());
+        assert!(stats.handshake_device_id().is_none(), "初始必须未握手");
+
+        let line = hd_runner::heartbeat::welcome_control_line("226eff4dce5d", 15);
+        pump_lines(
+            format!("{line}\n").as_bytes(),
+            "[runner:out]",
+            sink,
+            Some(Arc::clone(&stats)),
+        )
+        .await;
+
+        assert_eq!(
+            stats.handshake_device_id().as_deref(),
+            Some("226eff4dce5d"),
+            "welcome 行必须把设备 ID 落到宿主 stats 上"
+        );
+        assert_eq!(stats.handshake_heartbeat_s(), 15, "心跳节奏也要记下来");
+        assert!(
+            stats.last_heartbeat_ms() > 0,
+            "握手本身就是链路通的证据，必须顺带打心跳点"
+        );
+        // 握手行同样不刷 UI 日志面板（改成一行可读摘要，而不是原始 JSON）
+        let logs = ring.lock().unwrap().snapshot();
+        assert_eq!(logs.len(), 1, "只留一行摘要：{logs:?}");
+        assert!(logs[0].contains("握手成功"), "摘要必须可读：{logs:?}");
+    }
+
+    /// welcome 行不得被心跳判定误认（两者的 `op` 不同），也不得互相干扰。
+    #[tokio::test]
+    async fn pump_lines_distinguishes_welcome_from_heartbeat() {
+        let (_ring, sink) = sink_pair(LOG_RING_CAPACITY);
+        let stats = Arc::new(RuntimeStats::default());
+        let src = format!(
+            "{}\n",
+            hd_runner::heartbeat::welcome_control_line("dev-x", 15)
+        );
+        pump_lines(src.as_bytes(), "[runner:out]", sink, Some(Arc::clone(&stats))).await;
+
+        assert_eq!(stats.handshake_device_id().as_deref(), Some("dev-x"));
+    }
+
+    /// 形似但非法的 welcome 行（缺 device_id / 类型错 / 名字相近）必须**照常进日志**，
+    /// 绝不能把半条事实写进宿主状态。
+    #[tokio::test]
+    async fn pump_lines_ignores_malformed_welcome_lines() {
+        let (ring, sink) = sink_pair(LOG_RING_CAPACITY);
+        let stats = Arc::new(RuntimeStats::default());
+        let src = concat!(
+            r#"{"op":"welcome","heartbeat_s":15}"#,
+            "\n",
+            r#"{"op":"welcome","device_id":123}"#,
+            "\n",
+            r#"{"op":"welcome_typo","device_id":"x"}"#,
+            "\n",
+            "welcome ok\n",
+        );
+        pump_lines(src.as_bytes(), "[runner:out]", sink, Some(Arc::clone(&stats))).await;
+
+        assert!(
+            stats.handshake_device_id().is_none(),
+            "畸形 welcome 行不得写入设备 ID"
+        );
+        let logs = ring.lock().unwrap().snapshot();
+        assert_eq!(logs.len(), 4, "畸形行必须原样进日志：{logs:?}");
+    }
+
+    /// stderr 泵（`stats == None`）同样不得拦截 welcome 行（排障时行数要一致）。
+    #[tokio::test]
+    async fn stderr_pump_never_filters_welcome_shaped_lines() {
+        let (ring, sink) = sink_pair(LOG_RING_CAPACITY);
+        let line = hd_runner::heartbeat::welcome_control_line("dev-y", 15);
+        pump_lines(
+            format!("{line}\n").as_bytes(),
+            "[runner:err]",
+            sink,
+            None,
+        )
+        .await;
+        let logs = ring.lock().unwrap().snapshot();
+        assert_eq!(logs.len(), 1, "stderr 必须逐行照收：{logs:?}");
     }
 
     /// ③ stderr 泵（`stats == None`）绝不能拦截心跳形状的行：
